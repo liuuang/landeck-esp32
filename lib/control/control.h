@@ -9,7 +9,7 @@
 #include "http_deadline.h"
 #include "gena_subscription.h"
 #include "music_playlist.h"
-#include <WiFiUDP.h>
+#include <WiFiUdp.h>
 #include <freertos/queue.h>
 #include <atomic>
 #include "source.h"
