@@ -37,6 +37,15 @@ void onSourcePCM(const int16_t* pcm, uint16_t frames) {
   }
   if (!networkEnabled.load() || !decoder->acceptsDecoderPCM() || decoder->userPaused()) return;
   distributionUdp.sendPCM(stereo, count);
+#if LOG_LEVEL >= 2
+  static uint32_t lastSubmittedGeneration = 0;
+  const uint32_t generation = decoder->decoderGeneration();
+  if (count && decoder->acceptsDecoderPCM() && lastSubmittedGeneration != generation) {
+    lastSubmittedGeneration = generation;
+    LOGD("[TL] us=%u gen=%u stage=host_first_udp_submit frames=%u\n", (unsigned)micros(),
+         (unsigned)generation, (unsigned)count);
+  }
+#endif
   if (count) audioLevel.publishPcm(stereo, count * 2, millis());
 }
 

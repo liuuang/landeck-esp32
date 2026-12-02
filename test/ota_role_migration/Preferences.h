@@ -11,8 +11,9 @@ public:
   static inline bool rejectRoleWrite = false;
   static inline bool rejectCastRadioDelayWrite = false;
 
-  bool begin(const char* name, bool) { return std::strcmp(name, "app") == 0; }
+  bool begin(const char* name, bool) { return std::strcmp(name, "app") == 0 || std::strcmp(name, "fw_ota") == 0; }
   void end() {}
+  bool remove(const char* key) { return std::remove(key) == 0; }
   bool clear() {
     const char* keys[] = {"cfg", "role", "display", "eqHz", "eqQ", "eqDb", "castRadioDelay"};
     for (const char* key : keys) std::remove(key);

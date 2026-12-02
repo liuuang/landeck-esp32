@@ -1,13 +1,17 @@
 #include "pcm_u8.h"
 #include "http_chunk.h"
 #include "wav_pcm.h"
+#include "../lib/settings/tuning.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -134,6 +138,7 @@ private:
   enum { AUDIO_DATA, ST_WEBFILE, ST_WEBSTREAM, FORMAT_M3U8 };
   enum class StreamKind { Unknown, Finite, Live };
   int getDatamode() const { return AUDIO_DATA; }
+  void observeHttpBody(size_t) {}  // This fixture replaces the firmware's diagnostic sink.
   void processWebFile();
   void processWebStream();
   void readWebWavBody();
@@ -498,7 +503,39 @@ static void testAudioBufferWrap() {
   assert(buffer.writeSpace() == inputBufferBytes - 2);
 }
 
-int main() {
+static void measureWavPrefix(const char* path, uint32_t contentLength, int samples) {
+  std::ifstream input(path, std::ios::binary);
+  assert(input && samples > 0);
+  const std::vector<uint8_t> body((std::istreambuf_iterator<char>(input)), {});
+  const size_t waterSamples = (rate * PlaybackBuffer::DefaultStartMs / 1000) * 2;
+  using Clock = std::chrono::steady_clock;
+  auto micros = [](Clock::duration elapsed) {
+    return std::chrono::duration<double, std::micro>(elapsed).count();
+  };
+
+  for (int sample = 0; sample < samples; ++sample) {
+    Response response{body};
+    Audio decoder(response, contentLength, false, contentLength == 0);
+    startCapture(2, false);
+    auto firstPcm = Clock::time_point{};
+    const auto started = Clock::now();
+    for (now = 0; now < 200 && receivedPcm.size() < waterSamples; ++now) {
+      response.received = min(body.size(), response.received + 4096);
+      decoder.tick();
+      if (firstPcm == Clock::time_point{} && !receivedPcm.empty()) firstPcm = Clock::now();
+    }
+    const auto water = Clock::now();
+    assert(receivedPcm.size() >= waterSamples && firstPcm != Clock::time_point{});
+    std::printf("%.3f %.3f\n", micros(firstPcm - started), micros(water - started));
+  }
+}
+
+int main(int argc, char* argv[]) {
+  if (argc == 5 && std::strcmp(argv[1], "--measure-prefix") == 0) {
+    measureWavPrefix(argv[2], std::strtoul(argv[3], nullptr, 10), std::atoi(argv[4]));
+    return 0;
+  }
+  assert(argc == 1);
   Audio::testBitrateDuration();
   testAudioBufferWrap();
   for (bool contentLength : {false, true}) {

@@ -4,7 +4,7 @@
 #include "settings.h"
 
 namespace LanDeckWebUi {
-enum class Page { Player, Settings, Tuning, Network, Display, Update, Slaves, Radio, Direct, Diagnostics, Other };
+enum class Page { Player, Settings, Tuning, Network, Display, Update, Slaves, Radio, Direct, Playlist, Diagnostics, Other };
 enum class Icon { Sliders, Wifi, Play, Device, Chevron };
 
 inline const char* roleLabel(DeviceRole role) {
@@ -168,7 +168,7 @@ inline void begin(String& html, const char* title, Page page, bool setup = false
             ".top nav a{justify-content:flex-start;padding-inline:.7rem}"
             "h1{font-size:1.875rem;margin:.2rem 0 1.1rem}.status-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}"
             "section,.card{padding:1.15rem}}");
-  if (page == Page::Player || page == Page::Direct) {
+  if (page == Page::Player || page == Page::Direct || page == Page::Playlist) {
     html += F(".player-mode-panel{padding:.4rem}"
               ".player-mode{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr));gap:.3rem}"
               ".player-mode button{margin:0;padding-inline:.45rem;min-width:0;background:transparent;"
@@ -180,6 +180,9 @@ inline void begin(String& html, const char* title, Page page, bool setup = false
               ".player-source-actions{display:flex;flex-wrap:wrap;gap:.55rem;align-items:center}"
               ".player-source-actions .source-save:not([data-visible]){display:none}"
               ".player-feedback{min-block-size:1.35rem;margin:.45rem 0 0;font-size:.875rem}"
+              ".playlist-text{display:block;width:100%;min-height:48px;resize:vertical;font:inherit;"
+              "padding:.5rem .65rem;border:1px solid var(--field);border-radius:.55rem;"
+              "background:var(--surface);color:inherit}"
               "#selected-station{min-width:0;overflow-wrap:anywhere}"
               ".player-volume{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;margin:.75rem 0}"
               ".player-volume button{margin:0}.player-volume span{min-width:4.5rem;text-align:center}"
@@ -221,8 +224,8 @@ inline void begin(String& html, const char* title, Page page, bool setup = false
     }
     html += F("</nav>");
   }
-  html += setup || page == Page::Player ? F("</header><main id='content' class='simple'><h1>")
-                                       : F("</header><main id='content'><h1>");
+  html += setup || page == Page::Player || page == Page::Playlist
+      ? F("</header><main id='content' class='simple'><h1>") : F("</header><main id='content'><h1>");
   html += escapeHtml(title);
   html += F("</h1>");
 }

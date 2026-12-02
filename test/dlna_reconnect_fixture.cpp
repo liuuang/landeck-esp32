@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <string>
 #include <utility>
@@ -20,6 +22,8 @@
 #define LOGD(...)
 #define LOGV(...)
 #define LOGW(...)
+#define PROGMEM
+#define snprintf_P std::snprintf
 
 using std::max;
 using std::min;
@@ -40,14 +44,24 @@ public:
   bool isEmpty() const { return empty(); }
   int indexOf(const char* value, size_t start = 0) const { return static_cast<int>(find(value, start)); }
   int indexOf(char value, size_t start = 0) const { return static_cast<int>(find(value, start)); }
+  int lastIndexOf(char value) const { return static_cast<int>(rfind(value)); }
+  void remove(size_t start) { erase(start); }
   bool startsWith(const char* value) const { return find(value) == 0; }
   bool endsWith(const char* value) const { return !empty() && back() == *value; }
+  bool reserve(size_t bytes) {
+    std::string::reserve(bytes);
+    return true;
+  }
   bool concat(char value) {
     push_back(value);
     return true;
   }
   bool concat(const char* value, size_t length) {
     append(value, length);
+    return true;
+  }
+  bool concat(const String& value) {
+    append(value);
     return true;
   }
   bool equalsIgnoreCase(const String& value) const {
@@ -68,6 +82,45 @@ public:
     }
   }
 };
+
+namespace MusicPlaylist {
+struct Track { String uri, title; };
+using Tracks = std::vector<Track>;
+constexpr size_t MaxBytes = 32 * 1024;
+constexpr size_t MaxTracks = 128;
+constexpr size_t MaxUriBytes = 1013;
+enum class Result { Ok, Empty, Invalid, TooLarge, Hls, Unreachable };
+#include "music_playlist_parse.inc"
+static Tracks suppliedTracks;
+static Result suppliedResult = Result::Ok;
+static unsigned fetchCount = 0;
+
+static Result fetch(const String&, Tracks& out, uint32_t = 0,
+                    const std::atomic<bool>& = std::atomic<bool>{false}) {
+  ++fetchCount;
+  out = suppliedTracks;
+  return suppliedResult;
+}
+
+}
+
+static constexpr int pdPASS = 1;
+struct PendingTask { void (*run)(void*); void* arg; };
+static std::vector<PendingTask> pendingTasks;
+
+static int xTaskCreate(void (*task)(void*), const char*, unsigned, void* arg, int, void*) {
+  pendingTasks.push_back({task, arg});
+  return pdPASS;
+}
+
+static void vTaskDelete(void*) {}
+
+static void finishPlaylistTask(size_t index = 0) {
+  assert(index < pendingTasks.size());
+  const auto task = pendingTasks[index];
+  pendingTasks.erase(pendingTasks.begin() + index);
+  task.run(task.arg);
+}
 
 struct IPAddress {
   uint32_t value = 0;
@@ -194,6 +247,7 @@ public:
   bool decoded = true;
   StreamKind kind = StreamKind::Finite;
   uint32_t lastPcm = 100;
+  uint32_t lastOutputPcm = 0;
   uint32_t position = 0;
   bool seekable = false;
   size_t backlog = 0;
@@ -201,7 +255,9 @@ public:
   unsigned resumes = 0;
   String resumedUri;
   std::vector<String> started;
+  uint32_t playbackGeneration = 1;
 
+  uint32_t generation() const { return playbackGeneration; }
   bool isRunning() const { return running || pending || backlog; }
   bool connectionPending() const { return pending; }
   bool connectionFailed() const { return failed; }
@@ -211,13 +267,15 @@ public:
   uint32_t positionSec() const { return position; }
   bool seek(uint32_t target) {
     if (!seekable) return false;
+    ++playbackGeneration;
     position = target;
-    lastPcm = 0;
+    lastPcm = lastOutputPcm = 0;
     pending = true;
     running = false;
     return true;
   }
   uint32_t lastDecodedPcmMs() const { return lastPcm; }
+  uint32_t lastOutputPcmMs() const { return lastOutputPcm; }
   size_t outputBacklogBytes() const { return backlog; }
   StreamKind streamKind() const { return kind; }
   void setLiveRecoveryManaged(bool) {}
@@ -237,45 +295,54 @@ public:
     running = pending = failed = false;
   }
   void stop() {
+    ++playbackGeneration;
     running = pending = failed = ended = decoded = false;
-    lastPcm = 0;
+    lastPcm = lastOutputPcm = 0;
     position = 0;
     backlog = 0;
   }
   void clearNetworkSuspension() { suspended = false; }
   bool resumeNetwork(const char* uri, bool live) {
     assert(suspended && live == (kind == StreamKind::Live));
+    ++playbackGeneration;
     ++resumes;
     resumedUri = uri;
     suspended = false;
     pending = true;
-    lastPcm = 0;
+    lastPcm = lastOutputPcm = 0;
+    backlog = 0;
     return true;
   }
   void receivePcm() {
     assert(pending);
     pending = false;
     running = decoded = true;
-    lastPcm = millis();
+    lastPcm = lastOutputPcm = millis();
   }
 };
 
 struct RadioCatalog {
   struct Station {
+    String id = "station";
     String name = "Test station";
     String url = "http://radio.test/live.mp3";
   };
 
   bool radioMode = false;
-  int count() const { return 1; }
-  String selectedId() const { return "station"; }
-  int indexOf(const String& id) const { return id == "station" ? 0 : -1; }
+  String selection = "station";
+  int count() const { return 2; }
+  String selectedId() const { return selection; }
+  int indexOf(const String& id) const { return id == "station" ? 0 : id == "other" ? 1 : -1; }
   bool station(int index, Station& out) const {
-    if (index != 0) return false;
-    out = Station{};
+    if (index < 0 || index >= count()) return false;
+    out = index == 0 ? Station{} : Station{"other", "Other station", "http://radio.test/other.mp3"};
     return true;
   }
-  bool setSelection(bool radio, const char*) {
+  bool setSelection(bool radio, const String& id) {
+    if (!id.isEmpty()) {
+      if (indexOf(id) < 0) return false;
+      selection = id;
+    }
     radioMode = radio;
     return true;
   }
@@ -363,12 +430,32 @@ public:
   String m_lastURI = "http://media.test/track.mp3";
   String m_phoneURI = m_lastURI;
   String m_nextURI, m_pendingNext, m_previousURI;
+  MusicPlaylist::Tracks m_playlist;
+  String m_playlistUri;
+  size_t m_playlistIndex = 0;
+  bool m_playlistAdvancePending = false;
+  struct PlaylistFetch {
+    String uri;
+    uint32_t generation = 0;
+    MusicPlaylist::Tracks tracks;
+    MusicPlaylist::Result result = MusicPlaylist::Result::Unreachable;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> done{false};
+  };
+  PlaylistFetch* m_playlistFetchJob = nullptr;
+  PlaylistFetch* m_playlistFetchJobs[2]{};
+  String m_playlistFetchUri, m_playlistFetchNextUri;
+  IPAddress m_playlistFetchController;
+  uint32_t m_playlistFetchGeneration = 0;
+  bool m_playlistFetchPaused = false;
+  String m_name = "LanDeck";
   String m_udn = "uuid:9d1a0365-738e-47ff-a418-0123456789ab";
   uint32_t m_configId = 7;
   int m_clrRetries = 0, m_volPct = 55;
   uint32_t m_clrLastMs = 0, m_clrSeq = 0, m_volSaveAt = 0, m_rcLastMs = 0;
   uint32_t m_falseSince = 0, m_runningChkMs = 0, m_seekSuppressUntil = 0, m_stopRetryUntil = 0, m_transitionUntil = 0;
   uint32_t m_radioPcmDeadline = 0, m_radioRetryAt = 0, m_radioStableSince = 0, m_radioRecoveryPcm = 0;
+  uint32_t m_radioDrainSince = 0;
   uint32_t m_directSession = 0;
   uint32_t m_phoneEndedAt = 0;
   uint8_t m_radioRetryCount = 0;
@@ -398,10 +485,27 @@ public:
   bool queueNextTrack(bool manual = false);
   bool startQueuedNextTrack();
   bool playPreviousTrack();
-  bool startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious = true);
+  static constexpr size_t NoPlaylistTrack = static_cast<size_t>(-1);
+  bool startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious = true,
+                  size_t playlistIndex = NoPlaylistTrack);
+  bool playPlaylist(MusicPlaylist::Tracks tracks, PlaybackOrigin origin = PlaybackOrigin::Local,
+                    String playlistUri = String());
+  void clearPlaylist();
+  bool canStepPlaylist(int direction) const;
+  bool stepPlaylist(int direction);
+  bool replayCurrentTrack();
+  bool playlistFetchPending() const { return !m_playlistFetchUri.isEmpty(); }
+  bool beginPlaylistFetch(const String& uri, const IPAddress& controller);
+  bool launchPlaylistFetch();
+  bool schedulePlaylistFetch();
+  static void playlistFetchTask(void* arg);
+  void pollPlaylistFetch();
+  void cancelPlaylistFetch();
   void resumePlayback();
   void pausePlayback();
   void stopPlayback();
+  void handleDesc();
+  void handleSCPD();
   void handleEvent();
   void handleAVTransport();
   void clearCastHandover();
@@ -421,6 +525,10 @@ public:
   bool sendEventSub(int idx, const String& body);
   bool sendEventLastChange(const char* state);
   const String& avtCurrentUri() const;
+  const String& avtMediaUri() const;
+  const String& avtNextUri() const;
+  size_t avtTrackCount() const;
+  size_t avtTrackNumber() const;
   bool sourceOutputActive() const;
   const char* panelStateLabel() const;
   const char* avtActions() const;
@@ -430,10 +538,12 @@ public:
   bool panelRadioHasStations() const;
   String panelRadioStationName() const;
   bool panelSetRadioMode(bool radio);
+  bool panelSelectRadio(const String& id);
   void tickRadio();
   void resetRadioRecovery();
   void requestRadioPlayback();
   void retryRadio(uint32_t now, const char* reason);
+  bool radioOutputDraining(uint32_t now, bool terminal);
   void failRadio(uint32_t now, const char* reason);
 
   bool playbackBlocked() const { return m_playbackAccess != PlaybackAccess::Available; }
@@ -967,6 +1077,9 @@ static void testSoapRendererCapabilities() {
   assert(panel.m_server.responseBody.find("<Direction>Input</Direction>") != String::npos);
   assert(request(&ControlPanel::handleCM, "<GetProtocolInfo/>") == 200);
   assert(panel.m_server.responseBody.find("http-get:*:audio/x-m4a:*") != String::npos);
+  assert(panel.soap("GetTransportSettings", "<InstanceID>0</InstanceID>") == 200);
+  assert(panel.m_server.responseBody.find("<PlayMode>NORMAL</PlayMode>") != String::npos);
+  assert(panel.m_server.responseBody.find("<RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>") != String::npos);
   assert(request(&ControlPanel::handleRC,
     "<SetVolume xmlns:p=\"urn:schemas-upnp-org:service:RenderingControl:1\">"
     "<p:DesiredVolume> 32 </p:DesiredVolume></SetVolume>") == 200);
@@ -1186,6 +1299,156 @@ static void testRadioRecoversFromDecoderStall(bool localOutput) {
   ++clockMs;
   panel.loop();
   assert(panel.m_radioRetryPending && !panel.source.connectionPending());
+}
+
+static void openRadio(ControlPanel& panel, RadioCatalog& radio, Player& player) {
+  clockMs = UINT32_MAX - 100;
+  panel.m_radio = &radio;
+  panel.m_player = &player;
+  panel.source.kind = Source::StreamKind::Live;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  assert(panel.panelSetRadioMode(true));
+  panel.loop();
+  panel.source.receivePcm();
+  panel.loop();
+}
+
+static void testRadioDrain(bool wifi, bool progresses) {
+  ControlPanel panel;
+  RadioCatalog radio;
+  Player player;
+  openRadio(panel, radio, player);
+  panel.source.backlog = player.output.pendingBytes = 128;
+  player.output.playing = true;
+  if (wifi) {
+    panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Offline);
+    panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  } else {
+    panel.source.running = false;
+    panel.source.failed = true;
+  }
+  auto awaitingOutput = [&]() {
+    return wifi ? panel.m_playbackRecovery == ControlPanel::PlaybackRecovery::Waiting
+                : !panel.m_radioRetryPending;
+  };
+  panel.loop();
+  assert(awaitingOutput());
+  clockMs += 3499;
+  if (progresses) {
+    panel.source.backlog = player.output.pendingBytes = 64;
+    panel.source.lastOutputPcm = millis();
+  }
+  panel.loop();
+  assert(awaitingOutput());
+  ++clockMs;
+  panel.loop();
+  if (progresses) {
+    assert(awaitingOutput());
+    panel.source.backlog = player.output.pendingBytes = 0;
+    player.output.playing = false;
+    panel.loop();
+  }
+  assert(!awaitingOutput());
+  if (wifi) {
+    assert(panel.source.resumes == 1 && panel.source.started.size() == 1);
+    assert(panel.m_playbackRecovery == ControlPanel::PlaybackRecovery::Reopening);
+  } else {
+    assert(panel.m_radioRetryAt == millis() + 300);
+  }
+}
+
+static void testRadioBackoff(bool continuous) {
+  ControlPanel panel;
+  RadioCatalog radio;
+  Player player;
+  openRadio(panel, radio, player);
+  for (uint32_t delay : {300u, 1500u, 4000u}) {
+    panel.source.running = false;
+    panel.source.failed = true;
+    panel.loop();
+    const auto opens = panel.source.started.size();
+    assert(panel.m_radioRetryPending && panel.m_radioRetryAt == millis() + delay);
+    clockMs += delay - 1;
+    panel.loop();
+    assert(panel.source.started.size() == opens);
+    ++clockMs;
+    panel.loop();
+    assert(panel.source.started.size() == opens + 1);
+    panel.source.receivePcm();
+    panel.loop();
+    if (continuous && delay == 4000) {
+      // A 2.5 s gap starts a new stability interval even after PCM resumes.
+      clockMs += 2500;
+      panel.source.lastPcm = millis();
+      panel.loop();
+      assert(panel.m_radioRetryCount == 3);
+      for (int sample = 0; sample < 29; ++sample) {
+        clockMs += 1000;
+        panel.source.lastPcm = millis();
+        panel.loop();
+      }
+      clockMs += 999;
+      panel.source.lastPcm = millis();
+      panel.loop();
+      assert(panel.m_radioRetryCount == 3);
+      ++clockMs;
+      panel.source.lastPcm = millis();
+      panel.loop();
+      assert(panel.m_radioRetryCount == 0);
+    } else {
+      clockMs += 2100;
+      panel.source.lastPcm = millis();
+      panel.loop();
+    }
+  }
+  panel.source.running = false;
+  panel.source.failed = true;
+  panel.loop();
+  if (continuous) assert(panel.m_radioRetryPending && panel.m_radioRetryAt == millis() + 300);
+  else assert(panel.m_radioFailed && panel.m_userStopped && !panel.m_radioRetryPending);
+}
+
+static void testCancelRadioRecovery() {
+  for (bool wifi : {false, true}) {
+    for (bool reopening : {false, true}) {
+      for (int action = 0; action < 3; ++action) {
+        ControlPanel panel;
+        RadioCatalog radio;
+        Player player;
+        openRadio(panel, radio, player);
+        if (wifi) {
+          panel.source.backlog = player.output.pendingBytes = 128;
+          panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Offline);
+          panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+        } else {
+          panel.source.running = false;
+          panel.source.failed = true;
+        }
+        panel.loop();
+        assert(wifi ? panel.panelPlaybackRecovering() : panel.m_radioRetryPending);
+        if (reopening) {
+          clockMs += 300;
+          panel.source.backlog = player.output.pendingBytes = 0;
+          panel.loop();
+          assert(panel.m_radioOpening && panel.source.connectionPending());
+        }
+        const auto opens = panel.source.started.size();
+        const auto resumes = panel.source.resumes;
+        if (action == 0) panel.stopPlayback();
+        if (action == 1) {
+          assert(panel.panelSelectRadio("other"));
+          panel.loop();
+          assert(panel.source.started.back() == "http://radio.test/other.mp3");
+        }
+        if (action == 2)
+          assert(panel.soap("SetAVTransportURI", "<CurrentURI>http://phone.test/new.mp3</CurrentURI>") == 200);
+        clockMs += 4001;
+        panel.loop();
+        assert(!panel.m_radioRetryPending && !panel.panelPlaybackRecovering());
+        assert(panel.source.started.size() == opens + (action != 0) && panel.source.resumes == resumes);
+      }
+    }
+  }
 }
 
 enum class CastWaitOutcome { StartRadio, NextTrack, Stop, Pause };
@@ -1427,7 +1690,402 @@ static void testSourceBeforeOffline(InterruptedPlayback previous) {
   }
 }
 
-int main() {
+static void testDeviceOwnedPlaylist() {
+  ControlPanel panel;
+  RadioCatalog radio;
+  Settings settings;
+  settings.castRadioDelay = 8;
+  panel.m_radio = &radio;
+  panel.m_set = &settings;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  assert(panel.soap("Stop") == 200);
+
+  const String first = "http://media.test/first.wav";
+  const String second = "http://media.test/second.wav";
+  const String third = "http://media.test/third.wav";
+  const String playlist = "http://media.test/mix.M3U?sig=1";
+  MusicPlaylist::suppliedTracks = {{first, "First"}, {second, "Second"}, {third, "Third"}};
+  assert(panel.soap("SetAVTransportURI", "<CurrentURI>" + playlist + "</CurrentURI>") == 200);
+  assert(panel.soap("Play") == 200 && panel.source.started.empty());
+  assert(panel.soap("GetTransportInfo") == 200);
+  assert(panel.m_server.responseBody.indexOf("<CurrentTransportState>TRANSITIONING</CurrentTransportState>") >= 0);
+  assert(panel.soap("SetNextAVTransportURI", "<NextURI>http://media.test/legacy.wav</NextURI>") == 200);
+  finishPlaylistTask();
+  panel.tick();
+
+  assert(panel.source.started == std::vector<String>{first});
+  assert(panel.soap("GetMediaInfo") == 200);
+  assert(panel.m_server.responseBody.indexOf("<NrTracks>3</NrTracks>") >= 0);
+  assert(panel.m_server.responseBody.find("<CurrentURI>" + playlist + "</CurrentURI>") != String::npos);
+  assert(panel.m_server.responseBody.find("<NextURI>" + second + "</NextURI>") != String::npos);
+  assert(panel.m_nextURI.isEmpty());
+
+  auto completeTrack = [&]() {
+    panel.source.running = false;
+    panel.source.ended = true;
+    panel.onTrackEnded();
+    panel.onTrackEnded();
+  };
+  panel.source.receivePcm();
+  panel.tick();
+  completeTrack();
+  assert(panel.m_playlistAdvancePending && !panel.m_castRadioPending);
+  panel.tick();
+  assert(panel.source.started == (std::vector<String>{first, second}));
+  assert(panel.soap("GetPositionInfo") == 200);
+  assert(panel.m_server.responseBody.indexOf("<Track>2</Track>") >= 0);
+  assert(panel.m_server.responseBody.find("<TrackURI>" + second + "</TrackURI>") != String::npos);
+
+  panel.source.receivePcm();
+  assert(panel.soap("Pause") == 200 && panel.m_paused);
+  assert(panel.soap("Next") == 200 && !panel.m_paused && panel.source.started.back() == third);
+  assert(panel.soap("Previous") == 200 && panel.source.started.back() == second);
+  panel.source.receivePcm();
+  panel.tick();
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Offline);
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  panel.tick();
+  assert(panel.source.resumedUri == second && panel.m_playlistIndex == 1);
+  panel.source.receivePcm();
+  panel.tick();
+
+  panel.source.running = false;
+  panel.source.failed = true;
+  panel.tick();
+  assert(panel.source.started.back() == third && panel.m_playlistIndex == 2 && !panel.m_castRadioPending);
+  panel.source.receivePcm();
+  panel.tick();
+  completeTrack();
+  assert(panel.m_castRadioPending && panel.soap("Stop") == 200 && !panel.m_castRadioPending);
+  const auto count = panel.source.started.size();
+  panel.tick();
+  assert(panel.source.started.size() == count);
+  assert(panel.soap("Play") == 200 && panel.source.started.back() == third && panel.m_playlist.size() == 3);
+  assert(panel.soap("SetAVTransportURI", "<CurrentURI>http://media.test/new.wav</CurrentURI>") == 200);
+  assert(panel.m_playlist.empty());
+}
+
+static void testPlaylistControllerIsolation(bool selectRadio, bool checkRadioEmpty = false) {
+  clockMs = 100;
+  RadioCatalog radio;
+  ControlPanel panel;
+  panel.m_radio = &radio;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  const IPAddress oldPhone(192, 168, 0, 21), newPhone(192, 168, 0, 23);
+  const String station = "http://radio.test/live.mp3";
+  const String oldTrack = "http://media.test/old.mp3";
+  const String playlist = "http://media.test/new.m3u";
+  const auto soap = [&](const IPAddress& peer, const char* action, const String& args = {}) {
+    panel.m_server.remoteAddress = peer;
+    return panel.soap(action, args);
+  };
+  const auto cast = [&](const IPAddress& peer, const String& uri) {
+    return soap(peer, "SetAVTransportURI", "<CurrentURI>" + uri + "</CurrentURI>");
+  };
+  const auto blocked = [&](const char* action, const String& args = {}) {
+    assert(soap(oldPhone, action, args) == 500);
+    assert(panel.m_server.responseBody.find("<errorCode>701</errorCode>") != String::npos);
+  };
+
+  assert(cast(oldPhone, oldTrack) == 200);
+  panel.source.receivePcm();
+  panel.tick();
+  if (selectRadio) {
+    assert(panel.panelSetRadioMode(true));
+    panel.tick();
+    panel.source.receivePcm();
+    panel.tick();
+    const auto generation = panel.source.generation();
+    for (const char* action : {"Play", "Pause", "Stop"}) assert(soap(oldPhone, action) == 200);
+    assert(soap(oldPhone, "SetNextAVTransportURI", "<NextURI>" + oldTrack + "</NextURI>") == 200);
+    if (checkRadioEmpty) assert(cast(oldPhone, "") == 200);
+    assert(panel.m_radioSelected && panel.m_origin == ControlPanel::PlaybackOrigin::Radio);
+    assert(panel.source.generation() == generation && panel.source.running && panel.m_phoneURI == oldTrack);
+    assert(soap(oldPhone, "GetPositionInfo") == 200);
+    assert(panel.m_server.responseBody.find("<TrackURI></TrackURI>") != String::npos);
+  }
+  const auto sourceCount = panel.source.started.size();
+  MusicPlaylist::suppliedTracks = {{station, "Station as cast"}, {oldTrack, "Second track"}};
+  assert(cast(newPhone, playlist) == 200);
+  if (!selectRadio) blocked("SetAVTransportURI", "<CurrentURI />");
+  for (const char* action : {"Play", "Pause", "Stop", "Next", "Previous"}) blocked(action);
+  if (selectRadio) blocked("SetAVTransportURI", "<CurrentURI />");
+  blocked("SetNextAVTransportURI", "<NextURI>" + oldTrack + "</NextURI>");
+  blocked("Seek", "<Unit>ABS_TIME</Unit><Target>0:00:12</Target>");
+  assert(soap(oldPhone, "GetTransportInfo") == 200);
+  assert(panel.m_server.responseBody.find("<CurrentTransportState>TRANSITIONING</CurrentTransportState>") != String::npos);
+  assert(panel.playlistFetchPending() && !panel.m_playlistFetchPaused && panel.source.started.size() == sourceCount);
+
+  assert(soap(newPhone, "Pause") == 200 && panel.m_playlistFetchPaused);
+  assert(soap(newPhone, "Play") == 200 && !panel.m_playlistFetchPaused);
+  finishPlaylistTask();
+  panel.tick();
+  assert(!panel.m_radioSelected && panel.m_origin == ControlPanel::PlaybackOrigin::Phone);
+  assert(panel.source.started.size() == sourceCount + 1 && panel.source.started.back() == station);
+  assert(panel.m_playlistUri == playlist && panel.m_castOwner == newPhone);
+
+  if (selectRadio) {
+    assert(panel.panelSetRadioMode(true));
+    panel.tick();
+    panel.source.receivePcm();
+    const auto generation = panel.source.generation();
+    assert(panel.m_radioSelected && panel.source.started.back() == station);
+    assert(cast(newPhone, station) == 200 && panel.source.generation() != generation);
+    assert(!panel.m_radioSelected && panel.m_origin == ControlPanel::PlaybackOrigin::Phone);
+    assert(panel.m_playlist.empty() && panel.m_phoneURI == station && panel.source.started.back() == station);
+  }
+}
+
+static void testPlaylistStopRestoresRadioEventView() {
+  clockMs = 100;
+  RadioCatalog radio;
+  ControlPanel panel;
+  panel.m_radio = &radio;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  assert(panel.panelSetRadioMode(true));
+  panel.tick();
+  panel.source.receivePcm();
+  const auto generation = panel.source.generation();
+  const String sid = panel.subscribe("<http://phone.test:1400/event>");
+  panel.tick();
+  expectEvent(panel.jobs.back(), sid, 0, "phone.test", "NO_MEDIA_PRESENT");
+  assert(panel.soap("SetAVTransportURI", "<CurrentURI>http://media.test/new.m3u</CurrentURI>") == 200);
+  expectEvent(panel.jobs.back(), sid, 1, "phone.test", "TRANSITIONING");
+  panel.tick();
+  assert(panel.soap("Stop") == 200);
+  assert(panel.jobs.size() == 3);
+  expectEvent(panel.jobs.back(), sid, 2, "phone.test", "NO_MEDIA_PRESENT");
+  finishPlaylistTask();
+  panel.tick();
+  assert(!panel.playlistFetchPending() && panel.m_radioSelected && panel.source.running);
+  assert(panel.source.generation() == generation && panel.jobs.size() == 3);
+}
+
+static void testPlaylistFetchSupersedesPendingWorker() {
+  clockMs = 100;
+  ControlPanel panel;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  const String first = "http://media.test/a.m3u", second = "http://media.test/b.m3u";
+  const String latest = "http://media.test/c.m3u", track = "http://media.test/c.mp3";
+  const auto cast = [&](const String& uri) {
+    return panel.soap("SetAVTransportURI", "<CurrentURI>" + uri + "</CurrentURI>");
+  };
+  assert(cast(first) == 200 && pendingTasks.size() == 1);
+  assert(cast(second) == 200 && pendingTasks.size() == 2);
+  assert(cast(latest) == 200 && pendingTasks.size() == 2 && panel.source.started.empty());
+
+  // Even with the first request still blocked, the second finishing releases a slot for C.
+  MusicPlaylist::suppliedTracks = {{"http://media.test/b.mp3", "Obsolete"}, {track, "Ignored"}};
+  finishPlaylistTask(1);
+  panel.tick();
+  assert(pendingTasks.size() == 2 && panel.source.started.empty());
+  MusicPlaylist::suppliedTracks = {{track, "Current"}, {track, "Encore"}};
+  finishPlaylistTask(1);
+  panel.tick();
+  assert(panel.source.started == std::vector<String>{track} && panel.m_playlistUri == latest);
+  panel.source.receivePcm();
+  panel.tick();
+
+  MusicPlaylist::suppliedTracks = {{"http://media.test/a.mp3", "Obsolete"}, {track, "Ignored"}};
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.source.started == std::vector<String>{track} && panel.m_playlistUri == latest);
+  assert(!std::strcmp(panel.avtState(), "PLAYING"));
+}
+
+static void testCastStartupAndSeek() {
+  clockMs = 100;
+  ControlPanel panel;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  const String first = "http://media.test/a.mp3", second = "http://media.test/b.mp3";
+  const String latest = "http://media.test/c.mp3", next = "http://media.test/d.mp3";
+  for (const auto& uri : {first, second, latest}) {
+    assert(panel.soap("SetAVTransportURI", "<CurrentURI>" + uri + "</CurrentURI>") == 200);
+    const uint32_t generation = panel.source.generation();
+    const uint32_t transition = panel.m_transitionUntil;
+    assert(panel.soap("Play") == 200);
+    assert(panel.source.generation() == generation && panel.m_transitionUntil == transition);
+  }
+  assert((panel.source.started == std::vector<String>{first, second, latest}));
+  assert(panel.soap("SetNextAVTransportURI", "<NextURI>" + next + "</NextURI>") == 200);
+  assert(panel.m_nextURI == next && panel.source.started.size() == 3);
+  panel.source.receivePcm();
+  panel.tick();
+  assert(panel.m_transitionUntil == 0);
+  assert(panel.soap("Next") == 200 && panel.source.started.size() == 3);
+  panel.loop();
+  assert(panel.source.started.size() == 4 && panel.source.started.back() == next);
+  panel.source.receivePcm();
+  panel.tick();
+  panel.source.seekable = true;
+  assert(panel.soap("Seek", "<Unit>REL_TIME</Unit><Target>0:00:12</Target>") == 200);
+  assert(panel.source.connectionPending());
+  assert(panel.soap("GetPositionInfo") == 200);
+  assert(panel.m_server.responseBody.find("<RelTime>0:00:12</RelTime>") != String::npos);
+  assert(!std::strcmp(panel.avtState(), "TRANSITIONING"));
+  const auto seekGeneration = panel.source.generation();
+  assert(panel.soap("Play") == 200 && panel.source.generation() == seekGeneration);
+  panel.source.receivePcm();
+  panel.tick();
+  assert(!std::strcmp(panel.avtState(), "PLAYING"));
+  assert(panel.soap("GetPositionInfo") == 200);
+  assert(panel.m_server.responseBody.find("<RelTime>0:00:12</RelTime>") != String::npos);
+}
+
+static void testPlayingWaitsForLocalWrite() {
+  clockMs = 100;
+  ControlPanel panel;
+  Player player;
+  panel.m_player = &player;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  assert(panel.soap("SetAVTransportURI", "<CurrentURI>http://media.test/a.mp3</CurrentURI>") == 200);
+  panel.source.receivePcm();
+  player.output.playing = true;
+  panel.source.lastOutputPcm = 0;  // Ready to write, but the I²S driver returned zero.
+  panel.tick();
+  assert(!std::strcmp(panel.avtState(), "TRANSITIONING"));
+  assert(!panel.m_lastRunning && panel.m_transitionUntil != 0);
+  panel.source.lastOutputPcm = millis();
+  panel.tick();
+  assert(!std::strcmp(panel.avtState(), "PLAYING"));
+  assert(panel.m_lastRunning && panel.m_transitionUntil == 0);
+}
+
+static void measureControlDispatch() {
+  using Clock = std::chrono::steady_clock;
+  constexpr size_t samples = 50;
+  const char* actions[] = {"SetAVTransportURI", "Play", "SetNextAVTransportURI", "Next", "Seek", "GetPositionInfo"};
+  std::vector<double> elapsed[std::size(actions)];
+  for (size_t sample = 0; sample <= samples; ++sample) {
+    ControlPanel panel;
+    panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+    const auto run = [&](size_t index, const String& arguments = {}) {
+      const auto start = Clock::now();
+      const int result = panel.soap(actions[index], arguments);
+      const auto duration = std::chrono::duration<double, std::micro>(Clock::now() - start);
+      assert(result == 200);
+      if (sample) elapsed[index].push_back(duration.count());
+    };
+    run(0, "<CurrentURI>http://127.0.0.1/a.mp3</CurrentURI>");
+    run(1);
+    run(2, "<NextURI>http://127.0.0.1/b.mp3</NextURI>");
+    run(3);
+    panel.loop();
+    panel.source.receivePcm();
+    panel.source.seekable = true;
+    run(4, "<Unit>REL_TIME</Unit><Target>0:00:12</Target>");
+    run(5);
+  }
+  for (size_t index = 0; index < std::size(actions); ++index) {
+    auto& values = elapsed[index];
+    std::sort(values.begin(), values.end());
+    const double median = (values[samples / 2 - 1] + values[samples / 2]) / 2;
+    std::printf("host SOAP %s n=%zu median=%.2f us range=[%.2f, %.2f] us\n", actions[index], samples,
+                median, values.front(), values.back());
+  }
+
+  const String m3u = "#EXTM3U\n#EXTINF:1,First\nfirst.wav\n#EXTINF:1,Second\n../second.mp3\n"
+                     "#EXTINF:1,Third\n/third.wav\n";
+  const String base = "http://127.0.0.1/music/list.m3u";
+  std::vector<double> parseTimes;
+  for (size_t sample = 0; sample <= samples; ++sample) {
+    MusicPlaylist::Tracks tracks;
+    const auto start = Clock::now();
+    const auto result = MusicPlaylist::parse(m3u, base, tracks);
+    const auto duration = std::chrono::duration<double, std::micro>(Clock::now() - start);
+    assert(result == MusicPlaylist::Result::Ok && tracks.size() == 3);
+    assert(tracks[0].uri == "http://127.0.0.1/music/first.wav" && tracks[0].title == "First");
+    assert(tracks[1].uri == "http://127.0.0.1/second.mp3" && tracks[1].title == "Second");
+    assert(tracks[2].uri == "http://127.0.0.1/third.wav" && tracks[2].title == "Third");
+    if (sample) parseTimes.push_back(duration.count());
+  }
+  std::sort(parseTimes.begin(), parseTimes.end());
+  const double median = (parseTimes[samples / 2 - 1] + parseTimes[samples / 2]) / 2;
+  std::printf("host M3U parse (3 entries, %zu bytes) n=%zu median=%.2f us range=[%.2f, %.2f] us\n",
+              m3u.length(), samples, median, parseTimes.front(), parseTimes.back());
+}
+
+static void testPlaylistFetchPrecedence() {
+  ControlPanel panel;
+  panel.setPlaybackAccess(ControlPanel::PlaybackAccess::Available);
+  const auto cast = [&](const String& uri) {
+    return panel.soap("SetAVTransportURI", "<CurrentURI>" + uri + "</CurrentURI>");
+  };
+  const String list = "http://media.test/mix.m3u";
+  const String newerList = "http://media.test/newer.m3u";
+  const String hls = "http://media.test/live.m3u8";
+  const String track = "http://media.test/new.wav";
+  MusicPlaylist::suppliedTracks = {{track, "New"}, {track, "Encore"}};
+
+  assert(cast(list) == 200 && panel.soap("Stop") == 200);
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.source.started.empty() && panel.m_playlist.empty());
+
+  assert(cast(list) == 200 && cast(track) == 200);
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.source.started == std::vector<String>{track} && panel.m_playlist.empty());
+
+  assert(cast(list) == 200 && cast(newerList) == 200);
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.source.started.size() == 1 && panel.playlistFetchPending());
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.m_playlistUri == newerList && panel.m_playlist.size() == 2);
+
+  MusicPlaylist::suppliedResult = MusicPlaylist::Result::TooLarge;
+  assert(cast(list) == 200);
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.m_playlistUri == newerList && panel.source.started.size() == 2);
+
+  assert(cast(hls) == 200 && pendingTasks.empty() && panel.source.started.back() == hls);
+  MusicPlaylist::suppliedResult = MusicPlaylist::Result::Ok;
+  MusicPlaylist::suppliedTracks.resize(1);
+  assert(cast(list) == 200);
+  assert(panel.soap("SetNextAVTransportURI", "<NextURI>" + track + "</NextURI>") == 200);
+  finishPlaylistTask();
+  panel.tick();
+  assert(panel.source.started.back() == list && panel.m_playlist.empty() && panel.m_nextURI == track);
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "radio-retry") == 0) {
+    testRadioBackoff(false);
+    testRadioBackoff(true);
+    testCancelRadioRecovery();
+    return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "radio-server-drain") == 0 ||
+                    std::strcmp(argv[1], "radio-wifi-drain") == 0)) {
+    const bool wifi = std::strcmp(argv[1], "radio-wifi-drain") == 0;
+    testRadioDrain(wifi, true);
+    testRadioDrain(wifi, false);
+    return 0;
+  }
+  if (argc == 2) {
+    const std::string scenario = argv[1];
+    if (scenario == "pending-playlist-owner") { testPlaylistControllerIsolation(false); return 0; }
+    if (scenario == "pending-playlist-from-radio") { testPlaylistControllerIsolation(true); return 0; }
+    if (scenario == "radio-late-empty-uri") { testPlaylistControllerIsolation(true, true); return 0; }
+    if (scenario == "playlist-stop-radio-event") { testPlaylistStopRestoresRadioEventView(); return 0; }
+    if (scenario == "superseded-playlist-worker") { testPlaylistFetchSupersedesPendingWorker(); return 0; }
+    if (scenario == "cast-startup-seek") { testCastStartupAndSeek(); return 0; }
+    if (scenario == "playing-local-write") { testPlayingWaitsForLocalWrite(); return 0; }
+    if (scenario == "measure-control") { measureControlDispatch(); return 0; }
+  }
+  if (argc == 2) {
+    ControlPanel panel;
+    panel.m_name = "LanDeck <客厅> & \"音响\"";
+    panel.m_server.path = argv[1];
+    if (panel.m_server.path == "/desc.xml") panel.handleDesc();
+    else panel.handleSCPD();
+    assert(panel.m_server.response == 200);
+    std::fputs(panel.m_server.responseBody.c_str(), stdout);
+    return 0;
+  }
   testPlaybackFeedback();
   testSsdpCadence();
   testSsdpRestartsAfterSameIpDisconnect();
@@ -1438,6 +2096,14 @@ int main() {
   testSoapTransportUris();
   testCastHandover();
   testPhoneTrackNavigation();
+  testDeviceOwnedPlaylist();
+  testPlaylistControllerIsolation(false);
+  testPlaylistControllerIsolation(true, true);
+  testPlaylistStopRestoresRadioEventView();
+  testPlaylistFetchSupersedesPendingWorker();
+  testCastStartupAndSeek();
+  testPlayingWaitsForLocalWrite();
+  testPlaylistFetchPrecedence();
   testSoapRendererCapabilities();
   testPhoneTrackEnd(false);
   testPhoneTrackEnd(true);
@@ -1445,6 +2111,13 @@ int main() {
   testRadioOwnsTransportUntilFreshPhoneUri();
   testRadioRecoversFromDecoderStall(true);
   testRadioRecoversFromDecoderStall(false);
+  for (bool wifi : {false, true}) {
+    testRadioDrain(wifi, true);
+    testRadioDrain(wifi, false);
+  }
+  testRadioBackoff(false);
+  testRadioBackoff(true);
+  testCancelRadioRecovery();
   for (const auto outcome : {CastWaitOutcome::StartRadio, CastWaitOutcome::NextTrack,
                              CastWaitOutcome::Stop, CastWaitOutcome::Pause}) {
     testConfiguredCastWait(outcome);
@@ -1455,5 +2128,5 @@ int main() {
                               InterruptedPlayback::Completed, InterruptedPlayback::Stopped}) {
     testSourceBeforeOffline(previous);
   }
-  std::puts("PASS: SSDP discovery/rebind, independent GENA subscriptions, cast navigation, handover, cast wait, and radio/phone ownership");
+  std::puts("PASS: SSDP discovery/rebind, independent GENA subscriptions, cast navigation, device-owned playlists, handover, cast wait, and radio/phone ownership");
 }

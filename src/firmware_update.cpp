@@ -4,6 +4,7 @@
 #include <Preferences.h>
 #include <ctime>
 #include <esp_flash.h>
+#include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
@@ -57,7 +58,7 @@ constexpr char kAutoKey[] = "enabled";
 constexpr char kCheckedKey[] = "checked";
 constexpr char kFailedKey[] = "failed";
 constexpr char kTrialKey[] = "trial";
-constexpr uint32_t kSlotSize = 0x300000;
+constexpr uint32_t kSlotSize = FirmwareUpdate::MaxUploadFirmwareBytes;
 constexpr uint32_t kWeekSeconds = 7 * 24 * 60 * 60;
 constexpr uint32_t kIdleMs = 30000;
 constexpr uint32_t kHealthMs = 30000;
@@ -68,6 +69,9 @@ constexpr uint32_t kRetryMs = 5 * 60 * 1000;
 constexpr uint32_t kReadTimeoutMs = 8000;
 constexpr uint32_t kDownloadTimeoutMs = 120000;
 constexpr time_t kClockFloor = 1735689600;  // 2025-01-01 UTC
+constexpr size_t kMaxReleaseUrlLength = 3072;
+constexpr int kHttpBufferSize = 4096;
+static_assert(kHttpBufferSize > kMaxReleaseUrlLength + sizeof("GET  HTTP/1.1\r\n"));
 
 struct TrialRecord {
   uint32_t address;
@@ -104,7 +108,7 @@ bool newerVersion(const char* candidate) {
 }
 
 String httpsOrigin(const String& url) {
-  if (!url.startsWith("https://") || url.length() > 3072) return String();
+  if (!url.startsWith("https://") || url.length() > kMaxReleaseUrlLength) return String();
   for (unsigned i = 0; i < url.length(); ++i) {
     if (static_cast<uint8_t>(url[i]) <= ' ' || url[i] == '\\' || url[i] == '#') return String();
   }
@@ -159,13 +163,23 @@ class Response {
 public:
   ~Response() { close(); }
 
-  bool open(String url) {
+  bool open(const char* asset, const char* version = nullptr) {
+    String url = assetUrl(asset, version);
     for (unsigned attempt = 0; attempt < 5; ++attempt) {
-      if (!trustedUrl(url)) return false;
+      const unsigned hop = attempt + 1;
+      if (!trustedUrl(url)) {
+        LOGE("[OTA] %s: rejected URL on hop %u\n", asset, hop);
+        return false;
+      }
 
       esp_http_client_config_t config{};
       config.url = url.c_str();
       config.timeout_ms = kReadTimeoutMs;
+      // ESP-IDF 4.4 drops header fragments at receive-buffer boundaries and
+      // requires a complete request line in its transmit buffer. GitHub's
+      // signed asset redirect exceeds the default 512 bytes in both cases.
+      config.buffer_size = kHttpBufferSize;
+      config.buffer_size_tx = kHttpBufferSize;
       config.disable_auto_redirect = true;
       config.event_handler = onHeader;
       config.user_data = this;
@@ -173,20 +187,37 @@ public:
       if (kTlsCa[0]) config.cert_pem = kTlsCa;
       else config.crt_bundle_attach = esp_crt_bundle_attach;
       m_http = esp_http_client_init(&config);
-      if (!m_http) return false;
-      if (esp_http_client_open(m_http, 0) != ESP_OK) return false;
+      if (!m_http) {
+        LOGE("[OTA] %s: could not initialize HTTP client on hop %u\n", asset, hop);
+        return false;
+      }
+      const esp_err_t opened = esp_http_client_open(m_http, 0);
+      if (opened != ESP_OK) {
+        LOGE("[OTA] %s: could not open HTTP request on hop %u (%s)\n", asset, hop, esp_err_to_name(opened));
+        return false;
+      }
       m_length = esp_http_client_fetch_headers(m_http);
-      if (m_length < 0) return false;
+      if (m_length < 0) {
+        LOGE("[OTA] %s: could not read HTTP headers on hop %u\n", asset, hop);
+        return false;
+      }
       const int code = esp_http_client_get_status_code(m_http);
       if (code == 200) return true;
-      if (!(code == 301 || code == 302 || code == 303 || code == 307 || code == 308) ||
-          !m_location.length()) return false;
+      if (!(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
+        LOGE("[OTA] %s: HTTP %d on hop %u\n", asset, code, hop);
+        return false;
+      }
+      if (!m_location.length()) {
+        LOGE("[OTA] %s: missing or oversized HTTP redirect on hop %u\n", asset, hop);
+        return false;
+      }
 
       String target = m_location;
       if (target.startsWith("/") && !target.startsWith("//")) target = httpsOrigin(url) + target;
       close();
       url = target;
     }
+    LOGE("[OTA] %s: HTTP redirect limit reached\n", asset);
     return false;
   }
 
@@ -213,7 +244,7 @@ private:
     if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
         !strcasecmp(event->header_key, "location")) {
       auto* self = static_cast<Response*>(event->user_data);
-      if (strlen(event->header_value) <= 3072) self->m_location = event->header_value;
+      if (strlen(event->header_value) <= kMaxReleaseUrlLength) self->m_location = event->header_value;
     }
     return ESP_OK;
   }
@@ -221,7 +252,11 @@ private:
 
 bool readSmall(const char* name, uint8_t* bytes, size_t capacity, size_t& size) {
   Response response;
-  if (!response.open(assetUrl(name)) || response.length() > static_cast<int>(capacity)) return false;
+  if (!response.open(name)) return false;
+  if (response.length() > static_cast<int>(capacity)) {
+    LOGE("[OTA] %s: unexpected content length (%d bytes)\n", name, response.length());
+    return false;
+  }
   size = 0;
   const uint32_t started = millis();
   while (size < capacity && millis() - started < kReadTimeoutMs) {
@@ -232,9 +267,16 @@ bool readSmall(const char* name, uint8_t* bytes, size_t capacity, size_t& size) 
   }
   if (size == capacity) {
     uint8_t extra;
-    if (response.read(&extra, 1) != 0) return false;
+    if (response.read(&extra, 1) != 0) {
+      LOGE("[OTA] %s: could not finish reading within the size limit\n", name);
+      return false;
+    }
   }
-  return size > 0 && response.complete();
+  if (size == 0 || !response.complete()) {
+    LOGE("[OTA] %s: empty or incomplete HTTP body\n", name);
+    return false;
+  }
+  return true;
 }
 
 bool verifySignature(const uint8_t* bytes, size_t size, const uint8_t* signature, size_t signatureSize) {
@@ -380,9 +422,76 @@ bool FirmwareUpdate::resetPreferences() {
 }
 
 bool FirmwareUpdate::request() {
-  if (!m_worker || !m_configured || m_trialPending.load() || busy()) return false;
+  if (!m_worker || !m_configured || m_trialPending.load() || busy() || m_localUpload.load() ||
+      m_job.load() == Job::StageUpload) return false;
   m_requested.store(true);
   return true;
+}
+
+bool FirmwareUpdate::localUploadAvailable() const {
+  return m_worker && m_configured && m_storageOk && psramFound();
+}
+
+bool FirmwareUpdate::localUploadBusy() const {
+  return busy() || m_trialPending.load() || m_localUpload.load() || m_job.load() != Job::None;
+}
+
+FirmwareUpdate::UploadResult FirmwareUpdate::stageLocalUpload(uint8_t* bytes, size_t length) {
+  if (!localUploadAvailable()) return UploadResult::StorageError;
+  if (!bytes || length <= UploadHeaderBytes || length > MaxUploadBytes) return UploadResult::Invalid;
+  if (localUploadBusy() || !claim(Job::StageUpload)) return UploadResult::Busy;
+
+  const auto stage = [&] {
+    if (busy() || m_trialPending.load() || m_localUpload.load()) return UploadResult::Busy;
+
+    const size_t manifestLength = (static_cast<size_t>(bytes[0]) << 8) | bytes[1];
+    const size_t signatureLength = (static_cast<size_t>(bytes[2]) << 8) | bytes[3];
+    const size_t imageOffset = UploadHeaderBytes + manifestLength + signatureLength;
+    if (!manifestLength || manifestLength > MaxUploadManifestBytes || !signatureLength ||
+        signatureLength > MaxUploadSignatureBytes || imageOffset >= length) return UploadResult::Invalid;
+
+    const uint8_t* manifestBytes = bytes + UploadHeaderBytes;
+    if (memchr(manifestBytes, 0, manifestLength)) return UploadResult::Invalid;
+    alignas(4) char manifest[MaxUploadManifestBytes + 1];
+    memcpy(manifest, manifestBytes, manifestLength);
+    manifest[manifestLength] = '\0';
+    Manifest candidate;
+    if (!parseManifest(manifest, candidate.version, candidate.size, candidate.sha256) ||
+        candidate.size != length - imageOffset) return UploadResult::Invalid;
+    if (!newerVersion(candidate.version) ||
+        !verifySignature(reinterpret_cast<const uint8_t*>(manifest), manifestLength,
+                         manifestBytes + manifestLength, signatureLength)) return UploadResult::Rejected;
+
+    nvs_handle_t history;
+    if (nvs_open(kNamespace, NVS_READONLY, &history) != ESP_OK) return UploadResult::StorageError;
+    char failedVersion[sizeof(candidate.version)]{};
+    size_t failedLength = sizeof(failedVersion);
+    const esp_err_t read = nvs_get_str(history, kFailedKey, failedVersion, &failedLength);
+    nvs_close(history);
+    if (read != ESP_OK && read != ESP_ERR_NVS_NOT_FOUND) return UploadResult::StorageError;
+    if (read == ESP_OK && !strcmp(failedVersion, candidate.version)) return UploadResult::Rejected;
+
+    m_candidate = candidate;
+    m_localImageOffset = imageOffset;
+    m_localUpload.store(bytes);
+    m_candidateManual.store(false);
+    m_candidateReady.store(true);
+    m_installRetryAt.store(0);
+    m_requested.store(false);
+    publish(State::WaitingForIdle, "Upload signature verified. Waiting until playback is stopped", 0, candidate.version);
+    return UploadResult::Accepted;
+  };
+
+  const auto result = stage();
+  m_job.store(Job::None);
+  return result;
+}
+
+void FirmwareUpdate::discardLocalUpload() {
+  if (auto* bytes = m_localUpload.exchange(nullptr)) {
+    m_candidateReady.store(false);
+    heap_caps_free(bytes);
+  }
 }
 
 void FirmwareUpdate::begin(PrepareInstall prepareInstall) {
@@ -508,12 +617,12 @@ void FirmwareUpdate::trialExpired(void* instance) {
 
 bool FirmwareUpdate::installAllowed() const {
   return m_connected.load() && m_idleReady.load() && !m_trialPending.load() &&
-         (enabled() || m_candidateManual.load());
+         (m_localUpload.load() || enabled() || m_candidateManual.load());
 }
 
-void FirmwareUpdate::queue(Job job) {
-  m_job.store(job);
-  xTaskNotifyGive(m_worker);
+bool FirmwareUpdate::claim(Job job) {
+  Job previous = Job::None;
+  return m_job.compare_exchange_strong(previous, job);
 }
 
 void FirmwareUpdate::tick(bool connected, bool stopped, bool localHealthy) {
@@ -540,45 +649,50 @@ void FirmwareUpdate::tick(bool connected, bool stopped, bool localHealthy) {
   }
   const bool idle = m_trackingIdle && now - m_idleSince >= kIdleMs;
   m_idleReady.store(idle);
-  if (m_preparingInstall) {
+  if (m_job.load() == Job::PrepareInstall) {
     if (!installAllowed()) {
-      m_preparingInstall = false;
       m_busy.store(false);
+      m_job.store(Job::None);
     } else if (now - m_installStarted >= kMaintenanceLeadMs) {
-      m_preparingInstall = false;
       if (m_prepareInstall && !m_prepareInstall()) {
+        discardLocalUpload();
         m_installRetryAt.store(millis() + kRetryMs);
         publish(State::Error, "Could not save the active device role before updating");
         m_busy.store(false);
+        m_job.store(Job::None);
       } else {
-        queue(Job::Install);
+        m_job.store(Job::Install);
+        xTaskNotifyGive(m_worker);
       }
     }
     return;
   }
   if (!m_worker || !localHealthy || m_job.load() != Job::None) return;
   if (!connected || busy()) return;
-  const bool wanted = m_requested.load();
-  if (!wanted && !enabled() && !m_candidateManual.load()) return;
-  const auto epoch = time(nullptr);
-  if (epoch < kClockFloor) {
-    if (!m_clockStarted) {
-      configTime(0, 0, DLNA_OTA_NTP_SERVER, "time.cloudflare.com");
-      m_clockStarted = true;
-      m_clockStartedAt = now;
-      publish(State::Checking, "Waiting for network time before checking for firmware");
-    } else if (now - m_clockStartedAt >= kReadTimeoutMs && status().state == State::Checking) {
-      publish(State::Error, "Network time is unavailable. The check will retry when time is known");
+  if (!m_localUpload.load()) {
+    const bool wanted = m_requested.load();
+    if (!wanted && !enabled() && !m_candidateManual.load()) return;
+    const auto epoch = time(nullptr);
+    if (epoch < kClockFloor) {
+      if (!m_clockStarted) {
+        configTime(0, 0, DLNA_OTA_NTP_SERVER, "time.cloudflare.com");
+        m_clockStarted = true;
+        m_clockStartedAt = now;
+        publish(State::Checking, "Waiting for network time before checking for firmware");
+      } else if (now - m_clockStartedAt >= kReadTimeoutMs && status().state == State::Checking) {
+        publish(State::Error, "Network time is unavailable. The check will retry when time is known");
+      }
+      return;
     }
-    return;
+    const uint32_t last = m_lastCheck.load();
+    const bool weekly = idle && (last == 0 || (epoch >= last && epoch - last >= kWeekSeconds));
+    if (wanted || (enabled() && due(now, m_checkRetryAt.load()) && (m_bootCheckDue.load() || weekly))) {
+      if (claim(Job::Check)) xTaskNotifyGive(m_worker);
+      return;
+    }
   }
-  const uint32_t last = m_lastCheck.load();
-  const bool weekly = idle && (last == 0 || (epoch >= last && epoch - last >= kWeekSeconds));
-  if (wanted || (enabled() && due(now, m_checkRetryAt.load()) && (m_bootCheckDue.load() || weekly))) {
-    queue(Job::Check);
-  } else if (m_candidateReady.load() && installAllowed() && due(now, m_installRetryAt.load())) {
+  if (m_candidateReady.load() && installAllowed() && due(now, m_installRetryAt.load()) && claim(Job::PrepareInstall)) {
     // Give the application loop time to lock transport commands before flash is touched.
-    m_preparingInstall = true;
     m_installStarted = now;
     m_busy.store(true);
   }
@@ -594,7 +708,9 @@ void FirmwareUpdate::worker() {
     switch (m_job.load()) {
       case Job::Check: checkRelease(); break;
       case Job::Install: installRelease(); break;
-      case Job::None: break;
+      case Job::StageUpload:
+      case Job::PrepareInstall:
+      case Job::None: continue;
     }
     m_job.store(Job::None);
   }
@@ -605,11 +721,14 @@ void FirmwareUpdate::checkRelease() {
   m_checkRetryAt.store(millis() + kRetryMs);
   publish(State::Checking, "Checking the signed release manifest");
 
-  uint8_t bytes[512], signature[81];
+  uint8_t bytes[MaxUploadManifestBytes + 1], signature[MaxUploadSignatureBytes];
   size_t size = 0, sigSize = 0;
-  if (!readSmall("manifest.txt", bytes, sizeof(bytes) - 1, size) ||
-      !readSmall("manifest.sig", signature, sizeof(signature), sigSize)) {
-    publish(State::Error, "Could not download the release manifest and signature");
+  if (!readSmall("manifest.txt", bytes, sizeof(bytes) - 1, size)) {
+    publish(State::Error, "Could not download the release manifest (manifest.txt)");
+    return;
+  }
+  if (!readSmall("manifest.sig", signature, sizeof(signature), sigSize)) {
+    publish(State::Error, "Could not download the release signature (manifest.sig)");
     return;
   }
   bytes[size] = 0;
@@ -646,8 +765,13 @@ void FirmwareUpdate::checkRelease() {
 
 void FirmwareUpdate::installRelease() {
   const Manifest candidate = m_candidate;
+  const uint8_t* upload = m_localUpload.load();
+  const uint8_t* localImage = upload ? upload + m_localImageOffset : nullptr;
   auto fail = [&](const char* message, bool retry = true) {
-    if (!retry) m_candidateReady.store(false);
+    if (!retry) {
+      m_candidateReady.store(false);
+      discardLocalUpload();
+    }
     m_installRetryAt.store(millis() + kRetryMs);
     publish(State::Error, message, 0, candidate.version);
     m_busy.store(false);
@@ -666,13 +790,41 @@ void FirmwareUpdate::installRelease() {
     fail("No safe inactive OTA slot is available", false);
     return;
   }
+  alignas(4) uint8_t chunk[2048];
+  uint8_t computed[sizeof(candidate.sha256)];
+  if (localImage) {
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    bool okay = mbedtls_sha256_starts_ret(&sha, 0) == 0;
+    for (size_t offset = 0; okay && offset < candidate.size;) {
+      const size_t count = min(sizeof(chunk), static_cast<size_t>(candidate.size) - offset);
+      // The upload envelope may leave the image at an unaligned PSRAM address.
+      memcpy(chunk, localImage + offset, count);
+      okay = mbedtls_sha256_update_ret(&sha, chunk, count) == 0;
+      offset += count;
+    }
+    const bool matches = okay && mbedtls_sha256_finish_ret(&sha, computed) == 0 &&
+                         memcmp(computed, candidate.sha256, sizeof(computed)) == 0;
+    mbedtls_sha256_free(&sha);
+    if (!matches) {
+      fail("Uploaded firmware did not match the signed hash", false);
+      return;
+    }
+  }
 
-  publish(State::Downloading, "Downloading firmware to the inactive slot", 0, candidate.version);
+  const char* writing = localImage ? "Installing uploaded firmware to the inactive slot" :
+                                     "Downloading firmware to the inactive slot";
+  publish(State::Downloading, writing, 0, candidate.version);
   Response response;
-  if (!response.open(assetUrl("firmware.bin", candidate.version)) ||
-      (response.length() > 0 && static_cast<uint32_t>(response.length()) != candidate.size)) {
-    fail("Firmware download could not start");
-    return;
+  if (!localImage) {
+    if (!response.open("firmware.bin", candidate.version)) {
+      fail("Could not download the firmware image (firmware.bin)");
+      return;
+    }
+    if (response.length() > 0 && static_cast<uint32_t>(response.length()) != candidate.size) {
+      fail("Firmware download size did not match the signed manifest");
+      return;
+    }
   }
   if (!installAllowed()) {
     fail("Playback resumed or the update was paused");
@@ -680,19 +832,26 @@ void FirmwareUpdate::installRelease() {
   }
   esp_ota_handle_t transfer;
   if (esp_ota_begin(target, candidate.size, &transfer) != ESP_OK) {
-    fail("Could not open the inactive OTA slot");
+    fail("Could not open the inactive OTA slot", !localImage);
     return;
   }
 
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha);
   bool okay = mbedtls_sha256_starts_ret(&sha, 0) == 0;
-  uint8_t chunk[2048], computed[32];
   uint32_t total = 0;
   uint8_t progress = 0;
   const uint32_t started = millis();
   while (okay && total < candidate.size && installAllowed() && millis() - started < kDownloadTimeoutMs) {
-    const int count = response.read(chunk, min(sizeof(chunk), static_cast<size_t>(candidate.size - total)));
+    const size_t limit = min(sizeof(chunk), static_cast<size_t>(candidate.size - total));
+    int count;
+    if (localImage) {
+      // Flash writes temporarily disable the cache that makes PSRAM accessible.
+      memcpy(chunk, localImage + total, limit);
+      count = limit;
+    } else {
+      count = response.read(chunk, limit);
+    }
     if (count <= 0) {
       okay = false;
       break;
@@ -703,22 +862,23 @@ void FirmwareUpdate::installRelease() {
     const uint8_t next = total * 100 / candidate.size;
     if (next >= progress + 2) {
       progress = next;
-      publish(State::Downloading, "Downloading firmware to the inactive slot", progress, candidate.version);
+      publish(State::Downloading, writing, progress, candidate.version);
     }
   }
   // Reading once more consumes a chunked terminator and detects any cached surplus byte.
-  if (okay && total == candidate.size) {
+  if (!localImage && okay && total == candidate.size) {
     const int extra = response.read(chunk, 1);
     okay = extra == 0 && response.complete();
   }
-  const bool complete = okay && total == candidate.size && response.complete();
+  const bool complete = okay && total == candidate.size && (localImage || response.complete());
   const bool hashMatches = complete && mbedtls_sha256_finish_ret(&sha, computed) == 0 &&
                            memcmp(computed, candidate.sha256, sizeof(computed)) == 0;
   mbedtls_sha256_free(&sha);
   if (!complete || !hashMatches || !installAllowed()) {
     esp_ota_abort(transfer);
     if (complete && !hashMatches) fail("Firmware did not match the signed hash", false);
-    else fail("Firmware download was interrupted");
+    else if (localImage && !okay) fail("Could not write the uploaded firmware", false);
+    else fail(localImage ? "Firmware installation was interrupted" : "Firmware download was interrupted");
     return;
   }
   if (esp_ota_end(transfer) != ESP_OK) {
@@ -734,12 +894,14 @@ void FirmwareUpdate::installRelease() {
     fail("Could not save the boot trial record", false);
     return;
   }
-  if (!installAllowed() || esp_ota_set_boot_partition(target) != ESP_OK) {
+  const bool stillAllowed = installAllowed();
+  if (!stillAllowed || esp_ota_set_boot_partition(target) != ESP_OK) {
     prefs.remove(kTrialKey);
-    fail("The boot partition could not be switched");
+    fail("The boot partition could not be switched", !localImage || !stillAllowed);
     return;
   }
   prefs.end();
+  discardLocalUpload();
 
   publish(State::Rebooting, "Firmware verified. Restarting to check the new build", 100, candidate.version);
   LOGI("[OTA] Restarting to test firmware %s on %s\n", candidate.version, target->label);

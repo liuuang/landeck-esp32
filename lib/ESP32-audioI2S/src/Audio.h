@@ -198,6 +198,12 @@ public:
         m_cancelled = cancelled;
         m_cancelContext = context;
     }
+    // Optional numeric observations from the decoder task. No request strings leave Audio.
+    enum class HttpStage : uint8_t { Open, Sent, Header, Body, Range, PreviousClosed };
+    void setHttpObserver(void (*observer)(void*, HttpStage, uint32_t), void* context) {
+        m_httpObserver = observer;
+        m_httpObserverContext = context;
+    }
     void stopWebStream();
     bool setAudioPlayPosition(uint16_t sec);
     bool setFilePos(uint32_t pos);
@@ -250,6 +256,15 @@ private:
     bool requestHttp(const char* url, bool newPlayback, const char* user = "", const char* pwd = "");
     bool followHttpRedirect(const String& location);
     bool requestCancelled() const { return m_cancelled && m_cancelled(m_cancelContext); }
+    void observeHttp(HttpStage stage, uint32_t detail = 0) const {
+        if(m_httpObserver) m_httpObserver(m_httpObserverContext, stage, detail);
+    }
+    void observeHttpBody(size_t bytes) {
+        if(bytes && m_observeFirstBody) {
+            m_observeFirstBody = false;
+            observeHttp(HttpStage::Body, bytes);
+        }
+    }
     bool connectStreamHost(const char* host, uint16_t port);
 #ifndef AUDIO_NO_SD_FS
     void processLocalFile();
@@ -521,6 +536,9 @@ private:
     WiFiClient*           _client = nullptr;
     bool (*m_cancelled)(void*) = nullptr;
     void*                 m_cancelContext = nullptr;
+    void (*m_httpObserver)(void*, HttpStage, uint32_t) = nullptr;
+    void*                 m_httpObserverContext = nullptr;
+    bool                  m_observeFirstBody = false;
     bool                  m_streamAutoReconnect = true;
     bool                  m_webFileBodyComplete = false;
     bool                  m_playlistBodyComplete = false;

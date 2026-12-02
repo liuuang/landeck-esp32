@@ -8,6 +8,7 @@
 #include <Arduino.h>
 #include "http_deadline.h"
 #include "gena_subscription.h"
+#include "music_playlist.h"
 #include <WiFiUDP.h>
 #include <freertos/queue.h>
 #include <atomic>
@@ -85,7 +86,7 @@ public:
   bool panelPlaybackRecoveryFailed() const;
   bool idleForUpdate() const;
   void setPlaybackAccess(PlaybackAccess access);
-  WebServer& webServer() { return m_server; }
+  DeadlineWebServer& webServer() { return m_server; }
   void attachAdministration(bool (*authorize)(bool write), FactoryResetResult (*reset)()) {
     m_authorizeAdmin = authorize;
     m_requestReset = reset;
@@ -144,10 +145,29 @@ private:
   uint32_t m_radioPcmDeadline = 0;
   uint32_t m_radioStableSince = 0;
   uint32_t m_radioRecoveryPcm = 0;
+  uint32_t m_radioDrainSince = 0;
   uint32_t m_phoneEndedAt = 0;
   bool m_currentWasPlayed = false;
-  String m_nextURI;        // SetNextAVTransportURI 预载的下一首（AVT:2 连播机制，商业音箱都有）
+  String m_nextURI;        // URI supplied by SetNextAVTransportURI, opened when advancing
   String m_pendingNext;    // 播完待推进的下一首（EOF 回调在解码泵上下文不能直接 play，交给 poll 执行）
+  MusicPlaylist::Tracks m_playlist;
+  String m_playlistUri;
+  size_t m_playlistIndex = 0;
+  bool m_playlistAdvancePending = false;
+  struct PlaylistFetch {
+    String uri;
+    uint32_t generation = 0;
+    MusicPlaylist::Tracks tracks;
+    MusicPlaylist::Result result = MusicPlaylist::Result::Unreachable;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> done{false};
+  };
+  PlaylistFetch* m_playlistFetchJobs[2]{};
+  String m_playlistFetchUri;
+  String m_playlistFetchNextUri;
+  IPAddress m_playlistFetchController;
+  uint32_t m_playlistFetchGeneration = 0;
+  bool m_playlistFetchPaused = false;
   int m_volPct = DefaultVolumePct;   // RenderingControl 音量 0-100
   // ---- 音量/静音（P3：唯一入口 + RC 事件节流 + 延迟落盘）----
   bool     m_muted = false;
@@ -179,10 +199,24 @@ private:
     int idx;
     uint32_t generation;
     bool initial;
+#if defined(LOG_LEVEL) && LOG_LEVEL >= 2
+    uint32_t playbackGeneration;
+    uint32_t playlistId;
+    uint32_t sequence;
+#endif
   };
   struct NotifyResult { int idx; uint32_t generation; bool initial; bool sent; };
   QueueHandle_t m_notifyQueue = NULL, m_notifyResults = NULL;
   std::atomic<uint32_t> m_subGeneration[GenaSlotCount]{};
+#if defined(LOG_LEVEL) && LOG_LEVEL >= 2
+  struct AvQuerySample {
+    uint32_t atUs;
+    uint32_t generation;
+    uint32_t playlistId;
+    const char* state;
+  };
+  AvQuerySample m_avQuerySamples[3]{};
+#endif
   static void notifyTask(void* arg);
   void collectNotifyResults();
   SubState m_sub[GenaSlotCount];
@@ -215,6 +249,7 @@ private:
     const char* badge;
     const char* mode;
     String station;
+    String playlistTrack;
     String progress;
     String volume;
     String host;
@@ -223,6 +258,7 @@ private:
   WebPlaybackState webPlaybackState();
   uint8_t webTrackActions() const;
   void registerPlaybackRoutes();
+  void registerPlaylistRoutes();
   void handlePlaybackAction();
   void handlePlaybackStatus();
   bool beginDirectUrl(const String& url, String& error);
@@ -238,6 +274,7 @@ private:
   RadioCatalog::Result removeRadioStations(const String* ids, size_t count);
   void requestRadioPlayback();
   void resetRadioRecovery();
+  bool radioOutputDraining(uint32_t now, bool terminal);
   void retryRadio(uint32_t now, const char* reason);
   bool stepRadioStation(int direction);
   void tickRadio();
@@ -265,7 +302,21 @@ private:
   void sendClrAll();        // 向所有从机广播 CLR <seq> 并安排 ~600ms 内重发数次
   void sendAllSlaves(const char* msg); // 向所有从机单发一条 UDP 控制消息（PSE/PLY 等）
   bool sendEventLastChange(const char* state); // GENA LastChange → 订阅 callback（成功返回 true）
-  bool startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious = true);
+  static constexpr size_t NoPlaylistTrack = static_cast<size_t>(-1);
+  bool startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious = true,
+                  size_t playlistIndex = NoPlaylistTrack);
+  bool playPlaylist(MusicPlaylist::Tracks tracks, PlaybackOrigin origin = PlaybackOrigin::Local,
+                    String playlistUri = String());
+  void clearPlaylist();
+  bool canStepPlaylist(int direction) const;
+  bool stepPlaylist(int direction);
+  bool replayCurrentTrack();
+  bool playlistFetchPending() const { return !m_playlistFetchUri.isEmpty(); }
+  bool beginPlaylistFetch(const String& uri, const IPAddress& controller);
+  bool schedulePlaylistFetch();
+  static void playlistFetchTask(void* arg);
+  void pollPlaylistFetch();
+  void cancelPlaylistFetch();
   bool playbackBlocked() const { return m_playbackAccess != PlaybackAccess::Available; }
   bool canPauseWhileOffline() const {
     return m_playbackAccess == PlaybackAccess::Offline && m_playbackRecovery == PlaybackRecovery::Waiting;
@@ -273,6 +324,10 @@ private:
   void pollPlaybackRecovery();
   void failPlaybackRecovery();
   const String& avtCurrentUri() const;
+  const String& avtMediaUri() const;
+  const String& avtNextUri() const;
+  size_t avtTrackCount() const;
+  size_t avtTrackNumber() const;
   bool sourceOutputActive() const;
   const char* avtActions() const;
   const char* avtState() const;

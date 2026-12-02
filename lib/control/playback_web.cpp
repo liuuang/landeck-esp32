@@ -26,6 +26,7 @@ const char PlaybackScript[] PROGMEM = R"JS(
   const phoneGuide = document.getElementById('playback-phone-guide');
   const stationRow = document.getElementById('playback-station');
   const station = document.getElementById('selected-station');
+  const playlistRow = document.getElementById('playback-playlist');
   const catalog = document.getElementById('radio-catalog');
   const directPlay = document.getElementById('direct-play');
   const directSave = document.getElementById('direct-save');
@@ -71,7 +72,13 @@ const char PlaybackScript[] PROGMEM = R"JS(
       const radioMode = playback.modeKey === 'radio';
       if (status && status.textContent !== playback.status) status.textContent = playback.status;
       if (status && status.className !== playback.badge) status.className = playback.badge;
-      if (phoneGuide) phoneGuide.hidden = radioMode || ['播放中', '已暂停', '缓冲中', '正在恢复播放'].includes(playback.status);
+      const playlistTrack = playback.playlistTrack;
+      if (phoneGuide) phoneGuide.hidden = radioMode || !!playlistTrack ||
+        ['播放中', '已暂停', '缓冲中', '正在恢复播放', '正在读取歌单'].includes(playback.status);
+      if (playlistRow) {
+        setFact('playlist-current-track', playlistTrack);
+        playlistRow.hidden = !playlistTrack;
+      }
       setFact('playback-progress', playback.progress);
       setFact('playback-volume', playback.volume);
       setFact('playback-host', playback.host);
@@ -232,7 +239,12 @@ void appendDirectUrl(String& page, bool disabled, bool radioAvailable, const cha
 }
 
 bool ControlPanel::panelPlay() {
-  if (playbackBlocked() || !m_src || (!m_paused && !m_pendingNext.isEmpty())) return false;
+  if (playbackBlocked() || !m_src) return false;
+  if (playlistFetchPending()) {
+    if (m_playlistFetchPaused) resumePlayback();
+    return true;
+  }
+  if (!m_paused && (!m_pendingNext.isEmpty() || m_playlistAdvancePending)) return false;
   if (panelRadioMode() && !panelRadioHasStations()) return false;
   if (m_paused) {
     resumePlayback();
@@ -244,14 +256,16 @@ bool ControlPanel::panelPlay() {
     requestRadioPlayback();
     return true;
   }
-  const bool replayPhone = m_origin == PlaybackOrigin::Radio;
-  const String url = replayPhone ? m_phoneURI : m_lastURI;
-  return !url.isEmpty() && startTrack(url, replayPhone ? PlaybackOrigin::Phone : m_origin);
+  return replayCurrentTrack();
 }
 
 bool ControlPanel::panelPause() {
-  if (!m_src || (playbackBlocked() && !canPauseWhileOffline()) ||
-      panelRadioMode() || m_origin == PlaybackOrigin::Radio) return false;
+  if (!m_src || (playbackBlocked() && !canPauseWhileOffline())) return false;
+  if (playlistFetchPending()) {
+    if (!m_playlistFetchPaused) pausePlayback();
+    return true;
+  }
+  if (panelRadioMode() || m_origin == PlaybackOrigin::Radio) return false;
   if (m_paused) return true;
   if (m_userStopped) return false;
   const char* state = panelStateLabel();
@@ -261,12 +275,12 @@ bool ControlPanel::panelPause() {
 }
 
 uint8_t ControlPanel::webTrackActions() const {
-  if (m_role == DeviceRole::Slave || playbackBlocked() || !m_src) return 0;
+  if (m_role == DeviceRole::Slave || playbackBlocked() || !m_src || playlistFetchPending()) return 0;
   if (panelRadioMode()) return panelRadioHasStations() && m_radio->count() > 1 ? Previous | Next : 0;
-  if (!m_pendingNext.isEmpty()) return 0;
+  if (m_playlistAdvancePending || !m_pendingNext.isEmpty()) return 0;
   uint8_t actions = 0;
-  if (!m_previousURI.isEmpty()) actions |= Previous;
-  if (canQueueNextTrack()) actions |= Next;
+  if (m_playlist.empty() ? !m_previousURI.isEmpty() : canStepPlaylist(-1)) actions |= Previous;
+  if (m_playlist.empty() ? canQueueNextTrack() : canStepPlaylist(1)) actions |= Next;
   return actions;
 }
 
@@ -280,16 +294,31 @@ ControlPanel::WebPlaybackState ControlPanel::webPlaybackState() {
   const bool paused = !strcmp(current, "PAUSED");
   const bool buffering = !strcmp(current, "BUFFERING");
   const bool active = playing || buffering;
+  const bool fetchingPlaylist = playlistFetchPending();
+  const bool playlist = !receiver && !fetchingPlaylist && m_playlistIndex < m_playlist.size();
   WebPlaybackState view{};
   view.badge = "";
   view.mode = receiver ? "" : radioMode ? "网络电台" : "手机投播";
-  view.status = receiver ? "等待主机音频" : radioMode ? "已停止" : "等待手机投播";
+  view.status = receiver ? "等待主机音频" : radioMode || playlist ? "已停止" : "等待手机投播";
+  if (playlist) {
+    view.playlistTrack = String(static_cast<unsigned>(m_playlistIndex + 1));
+    view.playlistTrack += F(" / ");
+    view.playlistTrack += static_cast<unsigned>(m_playlist.size());
+    const String& title = m_playlist[m_playlistIndex].title;
+    if (!title.isEmpty()) {
+      view.playlistTrack += F(" · ");
+      view.playlistTrack += title;
+    }
+  }
   if (playbackBlocked() && !playing) {
     view.status = "播放未就绪";
     view.badge = "status-pending";
   } else if (!ready) {
     view.status = "音频不可用";
     view.badge = "status-error";
+  } else if (fetchingPlaylist) {
+    view.status = paused ? "已暂停" : "正在读取歌单";
+    if (!paused) view.badge = "status-pending";
   } else if (playing) {
     view.status = "播放中";
     view.badge = "status-ok";
@@ -326,7 +355,7 @@ ControlPanel::WebPlaybackState ControlPanel::webPlaybackState() {
   if (hasStations) view.station = panelRadioStationName();
   const unsigned duration = m_src ? m_src->durationSec() : 0;
   const unsigned position = m_src ? m_src->positionSec() : 0;
-  if (m_src && (playing || paused || (buffering && (duration || position)))) {
+  if (m_src && !fetchingPlaylist && (playing || paused || (buffering && (duration || position)))) {
     if (radioMode) {
       view.progress = F("直播");
     } else {
@@ -344,11 +373,12 @@ ControlPanel::WebPlaybackState ControlPanel::webPlaybackState() {
   }
   if (receiver || !ready || playbackBlocked()) return view;
   if (panelRadioAvailable()) view.actions |= radioMode ? Phone : Radio;
-  const bool hasSource = radioMode ? hasStations :
-      !(m_origin == PlaybackOrigin::Radio ? m_phoneURI : m_lastURI).isEmpty();
-  if (hasSource && (paused || (!active && m_pendingNext.isEmpty()))) view.actions |= Play;
-  if (active && !radioMode && m_origin != PlaybackOrigin::Radio) view.actions |= Pause;
-  if (active || paused || !m_pendingNext.isEmpty()) view.actions |= Stop;
+  const bool hasSource = fetchingPlaylist || (radioMode ? hasStations :
+      !(m_origin == PlaybackOrigin::Radio ? m_phoneURI : m_lastURI).isEmpty());
+  const bool advancing = m_playlistAdvancePending || !m_pendingNext.isEmpty();
+  if (hasSource && (paused || (!active && !advancing))) view.actions |= Play;
+  if (active && (fetchingPlaylist || (!radioMode && m_origin != PlaybackOrigin::Radio))) view.actions |= Pause;
+  if (active || paused || advancing) view.actions |= Stop;
   view.actions |= webTrackActions();
   return view;
 }
@@ -396,6 +426,7 @@ void ControlPanel::registerPlaybackRoutes() {
     finishPlaybackPost(m_server);
   });
   if (m_role == DeviceRole::Slave) return;
+  registerPlaylistRoutes();
   m_server.on("/playback/control", HTTP_POST, [this]() { handlePlaybackAction(); });
   m_server.on("/playback/url", HTTP_GET, [this]() {
     if (!m_authorizeAdmin) { m_server.send(503); return; }
@@ -465,6 +496,8 @@ void ControlPanel::handlePlaybackStatus() {
   if (m_role != DeviceRole::Slave) json += panelRadioMode() ? F("radio") : F("phone");
   json += F("\",\"station\":\"");
   json += jsonEscape(view.station);
+  json += F("\",\"playlistTrack\":\"");
+  json += jsonEscape(view.playlistTrack);
   json += F("\",\"progress\":\"");
   json += view.progress;
   json += F("\",\"volume\":\"");
@@ -568,7 +601,14 @@ void ControlPanel::handleLanDeckRoot() {
     page += station.isEmpty() ? F("暂无电台") : station;
     page += F("</dd></div>");
   }
-  if (!receiver) appendFact(page, "进度", "playback-progress", view.progress);
+  if (!receiver) {
+    page += F("<div id='playback-playlist'");
+    if (view.playlistTrack.isEmpty()) page += F(" hidden");
+    page += '>';
+    appendFact(page, "歌单", "playlist-current-track", view.playlistTrack);
+    page += F("</div>");
+    appendFact(page, "进度", "playback-progress", view.progress);
+  }
   if (receiver) appendFact(page, "主机", "playback-host", view.host);
   page += F("</dl>");
   page += F("<form method='post' action='/playback/volume' id='playback-volume-controls' class='player-volume' "
@@ -607,10 +647,12 @@ void ControlPanel::handleLanDeckRoot() {
   page += F("<p id='playback-message' class='player-feedback' role='status'></p>"
             "<p id='playback-connection' class='status-error' role='status' hidden>"
             "暂时连不上设备，正在重试。</p>");
+  if (!receiver) page += F("<a class='button secondary' href='/playback/playlist'>导入歌单</a>");
   page += F("</section>");
   if (!receiver) {
     page += F("<section id='playback-phone-guide'");
-    if (radioMode || !strcmp(view.status, "播放中") || !strcmp(view.status, "已暂停")) page += F(" hidden");
+    if (radioMode || playlistFetchPending() || !view.playlistTrack.isEmpty() || !strcmp(view.status, "播放中") ||
+        !strcmp(view.status, "已暂停")) page += F(" hidden");
     page += F("><h2>用手机投播</h2><ol class='steps'>"
               "<li>把手机和设备连到同一个 Wi-Fi。</li>"
               "<li>打开支持投播的音乐软件，点击「投播」或「DLNA」。</li>"

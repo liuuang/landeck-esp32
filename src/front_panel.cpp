@@ -19,7 +19,7 @@ constexpr uint32_t kVolumeRepeatMs = 140;
 constexpr uint32_t kRefreshMs = 250;
 constexpr uint32_t kFeedbackMs = 1800;
 constexpr uint32_t kMenuHoldMs = 800;
-constexpr uint32_t kRadioDoubleClickMs = 320;
+constexpr uint32_t kPlayDoubleClickMs = 320;
 constexpr uint32_t kFishFrameMs = 84;
 constexpr uint32_t kFishTripMs = 8000;
 constexpr uint32_t kFreshAudioMs = 250;
@@ -186,6 +186,8 @@ void FrontPanel::enterSetup() {
   if (!m_setupActive || m_updateScreen) {
     m_setupActive = true;
     m_updateScreen = false;
+    m_playHeld = false;
+    m_playPending = false;
     keepAwake();
   }
 }
@@ -333,7 +335,6 @@ void FrontPanel::showError() {
 void FrontPanel::enterMaintenance() {
   if (!m_updateScreen) {
     m_updateScreen = true;
-    m_playHeld = false;
     m_waitForRelease = true;
     open(Page::Home);
     keepAwake();
@@ -361,10 +362,17 @@ void FrontPanel::pollKeys(ControlPanel* control) {
     m_running = control != nullptr;
     m_lastInput = now;
   }
-  const bool radioPlay = control && control->panelRadioMode() && control->panelRadioAvailable() &&
-                         m_page == Page::Home && !m_setupActive && !m_updateScreen &&
-                         !m_waitForRelease && !m_screenOff && !m_saver;
-  if (!radioPlay) m_radioPlayPending = false;
+  const bool homePlay = control && control->panelRadioAvailable() && m_page == Page::Home &&
+                        !m_setupActive && !m_updateScreen && !m_waitForRelease && !m_screenOff && !m_saver;
+  const PlayContext context = !homePlay ? PlayContext::Other :
+                              control->panelRadioMode() ? PlayContext::HomeRadio : PlayContext::HomePhone;
+  if ((m_playHeld || m_playPending) && context != m_playContext) {
+    // Consume an in-flight second press even if it is still debouncing.
+    const KeyState& play = m_keys[Play];
+    if (play.rawPressed || play.stablePressed) m_waitForRelease = true;
+    m_playHeld = false;
+    m_playPending = false;
+  }
   bool anyPressed = false;
   for (uint8_t i = 0; i < KeyCount; ++i) {
     KeyState& key = m_keys[i];
@@ -383,16 +391,16 @@ void FrontPanel::pollKeys(ControlPanel* control) {
           m_refreshNeeded = true;
           m_waitForRelease = true;
           LOGD("[PANEL] Screen awake\n");
-        } else if (i == Play && (m_ready || radioPlay || m_playHeld)) {
+        } else if (i == Play && (m_ready || homePlay)) {
           if (pressed) {
             m_playPressedAt = key.changedAt;
             m_playHeld = true;
-            m_playStartedInRadio = radioPlay;
+            m_playContext = context;
             m_refreshNeeded = true;
           } else if (m_playHeld) {
             m_playHeld = false;
             m_refreshNeeded = true;
-            releasePlay(m_setupActive ? nullptr : control, now, radioPlay);
+            releasePlay(m_setupActive ? nullptr : control, now);
           }
         } else if (pressed) {
           press(static_cast<Key>(i), m_setupActive ? nullptr : control, now);
@@ -403,13 +411,13 @@ void FrontPanel::pollKeys(ControlPanel* control) {
   }
 
   if (!anyPressed) m_waitForRelease = false;
-  if (m_radioPlayPending && now - m_radioPlayReleasedAt >= kRadioDoubleClickMs) {
+  if (m_playPending && now - m_playReleasedAt >= kPlayDoubleClickMs) {
     const KeyState& play = m_keys[Play];
     // A second press inside the window can still be debouncing or held.
-    const bool secondPress = (m_playHeld && m_playPressedAt - m_radioPlayReleasedAt < kRadioDoubleClickMs) ||
-                             (play.rawPressed && play.changedAt - m_radioPlayReleasedAt < kRadioDoubleClickMs);
+    const bool secondPress = (m_playHeld && m_playPressedAt - m_playReleasedAt < kPlayDoubleClickMs) ||
+                             (play.rawPressed && play.changedAt - m_playReleasedAt < kPlayDoubleClickMs);
     if (!secondPress) {
-      m_radioPlayPending = false;
+      m_playPending = false;
       press(Play, control, now);
     }
   }
@@ -517,12 +525,12 @@ void FrontPanel::repeatVolume(ControlPanel* control, uint32_t now) {
   if (!adjustVolume(m_volumeRepeatKey, *control, now)) m_volumeRepeatKey = KeyCount;
 }
 
-void FrontPanel::releasePlay(ControlPanel* control, uint32_t now, bool radioPlay) {
+void FrontPanel::releasePlay(ControlPanel* control, uint32_t now) {
   const uint32_t releasedAt = m_keys[Play].changedAt;
   if (releasedAt - m_playPressedAt >= kMenuHoldMs) {
-    m_radioPlayPending = false;
+    m_playPending = false;
     if (!m_ready) {
-      if (radioPlay) press(Play, control, now);
+      if (m_playContext != PlayContext::Other) press(Play, control, now);
     } else if (m_page == Page::Home) {
       open(Page::Menu);
     } else {
@@ -530,16 +538,15 @@ void FrontPanel::releasePlay(ControlPanel* control, uint32_t now, bool radioPlay
     }
     return;
   }
-  if (m_playStartedInRadio != radioPlay) return;
-  if (!radioPlay) {
+  if (m_playContext == PlayContext::Other) {
     press(Play, control, now);
-  } else if (m_radioPlayPending) {
-    m_radioPlayPending = false;
-    if (control->panelSetRadioMode(false)) open(Page::Home);
+  } else if (m_playPending) {
+    m_playPending = false;
+    if (control->panelSetRadioMode(m_playContext == PlayContext::HomePhone)) open(Page::Home);
     else showFeedback(local("Cannot switch source", "暂无法切换音源"), now);
   } else {
-    m_radioPlayPending = true;
-    m_radioPlayReleasedAt = releasedAt;
+    m_playPending = true;
+    m_playReleasedAt = releasedAt;
   }
 }
 
@@ -694,6 +701,8 @@ void FrontPanel::editDisplay(Key key, uint32_t now) {
 }
 
 void FrontPanel::open(Page page, uint8_t selection) {
+  m_playHeld = false;
+  m_playPending = false;
   m_page = page;
   m_selection = selection;
   m_displayEditing = false;

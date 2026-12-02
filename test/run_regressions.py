@@ -28,6 +28,8 @@ def main():
 
     for filename, flag in (("wav_http_regression_test.py", "--compiler"),
                            ("dlna_reconnect_test.py", "--cxx"),
+                           ("radio_output_test.py", "--cxx"),
+                           ("front_panel_regression_test.py", "--cxx"),
                            ("ota_role_migration_test.py", "--cxx")):
         subprocess.run([sys.executable, str(suite / filename), flag, args.cxx], check=True)
 

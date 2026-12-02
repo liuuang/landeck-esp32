@@ -31,7 +31,7 @@ public:
   void service(bool decodeAllowed);
   bool acceptsDecoderPCM() const;
   uint32_t decoderGeneration() const { return m_decoderGeneration; }
-  uint32_t generation() const { return m_generation.load(); }
+  uint32_t generation() const override { return m_generation.load(); }
 
   bool isRunning() override;
   int channels() override { return status().channels; }
@@ -44,6 +44,7 @@ public:
   bool completedFor(uint32_t generation) const;
   bool hasDecodedAudio() const override { return status().hasDecoded; }
   uint32_t lastDecodedPcmMs() const override { return status().lastPcmMs; }
+  uint32_t lastOutputPcmMs() const override { return status().lastOutputPcmMs; }
   uint32_t outputBacklogBytes() const override { return status().outputBacklog; }
   bool connectionPending() const override { return status().pending; }
   bool connectionFailed() const override { return status().failed; }
@@ -70,6 +71,7 @@ private:
     uint32_t sampleRate = 44100;
     uint32_t duration = 0;
     uint32_t lastPcmMs = 0;
+    uint32_t lastOutputPcmMs = 0;
     uint32_t bufferedBytes = 0;
     uint32_t outputBacklog = 0;
     int channels = 2;
@@ -112,6 +114,9 @@ private:
 
   // The rest is exclusively owned by the decoder task.
   uint32_t m_decoderGeneration = 0;
+#if defined(LOG_LEVEL) && LOG_LEVEL >= 2
+  uint8_t m_tracedHttpRequests = 0;
+#endif
   uint32_t m_openedAt = 0;
   uint32_t m_lastRecoverMs = 0;
   int m_appliedVolume = -1;

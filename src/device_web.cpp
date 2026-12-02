@@ -1,7 +1,8 @@
 #include "device_web.h"
 
-#include <WebServer.h>
 #include <WiFi.h>
+#include <algorithm>
+#include <cstdlib>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <esp_timer.h>
@@ -9,6 +10,7 @@
 #include <new>
 #include <nvs.h>
 #include "firmware_update.h"
+#include "http_deadline.h"
 #include "lan_deck_web_ui.h"
 #include "oled_life.h"
 #include "oled_saver.h"
@@ -16,6 +18,7 @@
 #include "settings.h"
 #include "wifi_mgr.h"
 #include "web_assets/dialog_script.h"
+#include "web_assets/firmware_upload_script.h"
 #include "web_assets/saver_script.h"
 #include "web_assets/wifi_setup_script.h"
 #include "web_assets/wifi_qr_decoder.h"
@@ -35,6 +38,9 @@ constexpr char SaverImportPath[] = "/display/saver-import";
 // Arduino WebServer does not parse query arguments for raw request bodies.
 constexpr char SaverImportRowPath[] = "/display/saver-import/row";
 constexpr char SaverContentType[] = "application/x-lan-deck-oled";
+constexpr char FirmwareUploadPath[] = "/update/upload";
+constexpr char FirmwareUploadContentType[] = "application/octet-stream";
+constexpr char FirmwareUploadIncomplete[] = "没有收到完整的固件更新文件。";
 
 const char* wifiScanFeedback(const WifiMgr& wifi) {
   using Scan = WifiMgr::ScanState;
@@ -79,12 +85,13 @@ const char* nextPage(const String& next) {
   if (next == "/" || next == "/play" || next == "/stop" ||
       next == "/playback/control" || next == "/playback/volume") return "/";
   if (next == "/playback/url" || next == "/playback/url/save") return "/playback/url";
+  if (next == "/playback/playlist") return "/playback/playlist";
   if (next == "/wifi" || next.startsWith("/wifi/")) return "/wifi";
   if (next == "/slaves" || next == "/slave/ctl") return "/slaves";
   if (next == "/security") return "/security";
   if (next == "/tuning" || next.startsWith("/tuning/")) return "/tuning";
   if (next == "/display" || next.startsWith("/display/")) return "/display";
-  if (next == "/update" || next == "/update/check") return "/update";
+  if (next == "/update" || next == "/update/check" || next == FirmwareUploadPath) return "/update";
   if (next == "/radio" || next.startsWith("/radio/")) return "/radio";
   if (next == "/diagnostics") return "/diagnostics";
   return "/settings";
@@ -127,8 +134,8 @@ const char* updateText(FirmwareUpdate::State state) {
     case State::Idle: return "可以检查更新";
     case State::Checking: return "正在检查签名发布信息";
     case State::UpToDate: return "已是最新稳定版本";
-    case State::WaitingForIdle: return "已验证新版本，等待停止播放";
-    case State::Downloading: return "正在下载并验证固件";
+    case State::WaitingForIdle: return "已确认新版本，等待停止播放";
+    case State::Downloading: return "正在验证并写入固件";
     case State::Rebooting: return "正在重启";
     case State::VerifyingBoot: return "正在检查新版本能否正常运行";
     case State::RolledBack: return "已恢复到上一可用版本";
@@ -217,7 +224,147 @@ private:
   bool m_finished = false;
 };
 
-DeviceWeb::DeviceWeb(WebServer& web, Settings& settings, WifiMgr& wifi, FirmwareUpdate& update)
+class FirmwareUploadHandler final : public RequestHandler {
+public:
+  explicit FirmwareUploadHandler(DeviceWeb& deviceWeb) : m_deviceWeb(deviceWeb) {}
+
+  bool canHandle(HTTPMethod method, String uri) override {
+    return method == HTTP_POST && canRaw(uri);
+  }
+
+  bool canRaw(String uri) override { return uri == FirmwareUploadPath; }
+
+  void raw(WebServer& server, String, HTTPRaw& raw) override {
+    switch (raw.status) {
+      case RAW_START: {
+        clear();
+        const char* message = nullptr;
+        if (const int status = m_deviceWeb.firmwareUploadAccess(message)) {
+          m_deviceWeb.m_web.rejectRawUpload(status, message);
+          return;
+        }
+        if (server.header("Content-Type") != FirmwareUploadContentType) {
+          m_deviceWeb.m_web.rejectRawUpload(415, "请从固件更新页面选择并上传三个文件。");
+          return;
+        }
+        const int length = server.clientContentLength();
+        if (length < int(sizeof(m_prefix) + 3)) {
+          m_deviceWeb.m_web.rejectRawUpload(400, FirmwareUploadIncomplete);
+          return;
+        }
+        if (size_t(length) > FirmwareUpdate::MaxUploadBytes) {
+          m_deviceWeb.m_web.rejectRawUpload(413, "固件更新文件超出大小限制。");
+          return;
+        }
+        m_expected = size_t(length);
+        break;
+      }
+      case RAW_WRITE:
+        append(raw.buf, raw.currentSize);
+        break;
+      case RAW_END:
+        break;
+      case RAW_ABORTED:
+        clear();
+        break;
+    }
+  }
+
+  bool handle(WebServer& server, HTTPMethod method, String uri) override {
+    if (!canHandle(method, uri)) return false;
+    const char* message = nullptr;
+    int status = m_deviceWeb.firmwareUploadAccess(message);
+    if (!status) {
+      if (!m_buffer || m_size != m_expected) {
+        status = 400;
+        message = FirmwareUploadIncomplete;
+      } else {
+        using Result = FirmwareUpdate::UploadResult;
+        switch (m_deviceWeb.m_update.stageLocalUpload(m_buffer.get(), m_size)) {
+          case Result::Accepted:
+            m_buffer.release();
+            status = 202;
+            message = "已接收固件更新，设备将在停止播放后验证并安装。";
+            break;
+          case Result::Busy:
+            status = 409;
+            message = "设备正在处理固件更新，请稍后查看更新状态。";
+            break;
+          case Result::Invalid:
+            status = 400;
+            message = "固件文件的格式或大小与清单不匹配，请重新选择同一发布版本的文件。";
+            break;
+          case Result::Rejected:
+            status = 422;
+            message = "签名或固件版本未通过验证，请核对发布渠道和版本。";
+            break;
+          case Result::StorageError:
+            status = 503;
+            message = "设备暂时无法保存更新状态，请稍后重试。";
+            break;
+        }
+      }
+    }
+    clear();
+    m_deviceWeb.noCache();
+    server.send(status, "text/plain; charset=utf-8", message);
+    return true;
+  }
+
+private:
+  struct ReleaseBuffer {
+    void operator()(uint8_t* value) const { free(value); }
+  };
+
+  void clear() {
+    m_buffer.reset();
+    m_size = m_expected = 0;
+  }
+
+  void append(const uint8_t* data, size_t bytes) {
+    if (bytes > m_expected - m_size) {
+      m_deviceWeb.m_web.rejectRawUpload(413, "固件更新文件超出申报大小。");
+      return;
+    }
+    if (!m_buffer) {
+      const size_t prefixBytes = std::min(bytes, sizeof(m_prefix) - m_size);
+      memcpy(m_prefix + m_size, data, prefixBytes);
+      m_size += prefixBytes;
+      if (m_size < sizeof(m_prefix)) return;
+      const size_t manifestBytes = (uint16_t(m_prefix[0]) << 8) | m_prefix[1];
+      const size_t signatureBytes = (uint16_t(m_prefix[2]) << 8) | m_prefix[3];
+      const size_t metadataBytes = sizeof(m_prefix) + manifestBytes + signatureBytes;
+      if (!manifestBytes || !signatureBytes || metadataBytes >= m_expected) {
+        m_deviceWeb.m_web.rejectRawUpload(400, FirmwareUploadIncomplete);
+        return;
+      }
+      if (manifestBytes > FirmwareUpdate::MaxUploadManifestBytes ||
+          signatureBytes > FirmwareUpdate::MaxUploadSignatureBytes ||
+          m_expected - metadataBytes > FirmwareUpdate::MaxUploadFirmwareBytes) {
+        m_deviceWeb.m_web.rejectRawUpload(413, "固件清单、签名或应用文件超出大小限制。");
+        return;
+      }
+      m_buffer.reset(static_cast<uint8_t*>(heap_caps_malloc(m_expected, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+      if (!m_buffer) {
+        m_deviceWeb.m_web.rejectRawUpload(503, "设备暂时没有足够的内存接收固件，请稍后重试。");
+        return;
+      }
+      memcpy(m_buffer.get(), m_prefix, sizeof(m_prefix));
+      data += prefixBytes;
+      bytes -= prefixBytes;
+    }
+    memcpy(m_buffer.get() + m_size, data, bytes);
+    m_size += bytes;
+  }
+
+  DeviceWeb& m_deviceWeb;
+  std::unique_ptr<uint8_t, ReleaseBuffer> m_buffer;
+  uint8_t m_prefix[FirmwareUpdate::UploadHeaderBytes]{};
+  size_t m_size = 0;
+  size_t m_expected = 0;
+};
+
+DeviceWeb::DeviceWeb(DeadlineWebServer& web, Settings& settings, WifiMgr& wifi, FirmwareUpdate& update)
     : m_web(web), m_settings(settings), m_wifi(wifi), m_update(update) {}
 
 void DeviceWeb::begin() {
@@ -290,6 +437,14 @@ void DeviceWeb::begin() {
   m_web.on("/update", HTTP_GET, [this]() { updatePage(); });
   m_web.on("/update", HTTP_POST, [this]() { updateAction(false); });
   m_web.on("/update/check", HTTP_POST, [this]() { updateAction(true); });
+  m_web.on("/assets/firmware-upload.js", HTTP_GET, [this]() {
+    if (!authorize(false)) return;
+    noCache();
+    m_web.send_P(200, PSTR("application/javascript; charset=utf-8"), WebAssets::FirmwareUploadScript);
+  });
+  auto* firmwareUpload = new FirmwareUploadHandler(*this);
+  m_web.addHandler(firmwareUpload);
+  m_web.setLargeRawUpload(*firmwareUpload, FirmwareUpdate::MaxUploadBytes);
 }
 
 void DeviceWeb::loadLoginProtection() {
@@ -472,7 +627,7 @@ void DeviceWeb::sendPage(const char* title, const String& body, bool ap, int sta
   const char* policy = interactiveWifi
       ? "default-src 'none'; script-src 'self'; connect-src 'self'; img-src blob:; "
         "style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
-      : route == "/display" && status == 200
+      : (route == "/display" || route == "/update") && status == 200
           ? "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; "
             "form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
           : "default-src 'none'; style-src 'unsafe-inline'; "
@@ -1265,6 +1420,13 @@ void DeviceWeb::updatePage() {
   using Channel = FirmwareUpdate::Channel;
   using State = FirmwareUpdate::State;
   const auto status = m_update.status();
+  const bool localUploadAvailable = m_update.localUploadAvailable();
+  const bool localUploadBusy = m_update.localUploadBusy();
+  const bool wait = status.state == State::Checking || status.state == State::WaitingForIdle ||
+                    status.state == State::Downloading || status.state == State::Rebooting ||
+                    status.state == State::VerifyingBoot;
+  // Preserve files chosen while a network check is waiting for time or playback to stop.
+  const bool refresh = wait && (!localUploadAvailable || localUploadBusy);
   String body = F("<section><h2>更新状态</h2><p><strong>");
   body += status.channel == Channel::Development && status.state == State::Disabled
             ? "联网更新已禁用" : updateText(status.state);
@@ -1298,6 +1460,7 @@ void DeviceWeb::updatePage() {
     body += escapeHtml(status.detail);
     body += F("</p>");
   }
+  if (wait && !refresh) body += F("<a href='/update'>重新查看状态</a>");
   body += F("</section>");
   if (status.available) {
     body += F("<section><h2>更新设置</h2><p class='muted'>"
@@ -1314,10 +1477,57 @@ void DeviceWeb::updatePage() {
     if (m_update.busy() || status.state == State::VerifyingBoot || !m_wifi.connected()) body += F(" disabled");
     body += F(">立即检查</button></form></section>");
   }
-  const bool wait = status.state == State::Checking || status.state == State::WaitingForIdle ||
-                    status.state == State::Downloading || status.state == State::Rebooting ||
-                    status.state == State::VerifyingBoot;
-  sendPage("固件更新", body, false, 200, wait ? "/update" : nullptr);
+  body += F("<section><h2>上传签名固件</h2>");
+  if (!localUploadAvailable) {
+    body += F("<p class='muted'>本机暂时无法接收签名固件。</p>");
+  } else if (localUploadBusy) {
+    body += F("<p class='muted'>请等待当前更新操作完成后再上传。</p>");
+  } else {
+    body += F("<p class='muted'>选择同一发布版本的三个文件。设备会在停止播放后安装，更新期间请保持供电。</p>"
+              "<form id='firmware-upload' method='post' action='/update/upload'>"
+              "<label>发布清单（manifest.txt）<input type='file' name='manifest' accept='.txt' "
+              "data-max-bytes='511' data-file-name='manifest.txt' data-limit='511 字节' required></label>"
+              "<label>清单签名（manifest.sig）<input type='file' name='signature' accept='.sig' "
+              "data-max-bytes='81' data-file-name='manifest.sig' data-limit='81 字节' required></label>"
+              "<label>固件应用（firmware.bin）<input type='file' name='firmware' accept='.bin' "
+              "data-max-bytes='3145728' data-file-name='firmware.bin' data-limit='3 MiB' required></label>"
+              "<button type='submit' disabled>上传固件</button>"
+              "<p><progress id='firmware-upload-progress' aria-label='固件文件上传进度' max='100' hidden></progress></p>"
+              "<p><span id='firmware-upload-status' role='status'></span></p>"
+              "<a href='/update' id='firmware-upload-result' hidden>查看更新状态</a></form>"
+              "<noscript><p>请启用 JavaScript 后再上传。</p></noscript>"
+              "<script defer src='/assets/firmware-upload.js'></script>");
+  }
+  body += F("</section>");
+  sendPage("固件更新", body, false, 200, refresh ? "/update" : nullptr);
+}
+
+int DeviceWeb::firmwareUploadAccess(const char*& message) {
+  if (isApClient()) {
+    message = "配网热点只提供 Wi-Fi 配网，请通过局域网打开固件更新页面。";
+    return 403;
+  }
+  if (!sameOriginPost(false)) {
+    message = "请从设备地址打开固件更新网页后再提交。";
+    return 403;
+  }
+  if (m_loginProtection == LoginProtection::Unavailable) {
+    message = "设备暂时无法读取登录保护设置。";
+    return 503;
+  }
+  if (m_loginProtection == LoginProtection::On && !findSession()) {
+    message = "请重新打开固件更新页面，登录设备后再上传。";
+    return 403;
+  }
+  if (m_update.localUploadBusy()) {
+    message = "设备正在处理固件更新，请稍后查看更新状态。";
+    return 409;
+  }
+  if (!m_update.localUploadAvailable()) {
+    message = "本机暂时无法接收签名固件。";
+    return 503;
+  }
+  return 0;
 }
 
 void DeviceWeb::updateAction(bool manual) {

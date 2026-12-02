@@ -46,6 +46,7 @@ public:
 private:
   enum Key : uint8_t { VolumeDown, VolumeUp, Previous, Next, Play, KeyCount };
   enum class Page : uint8_t { Home, Menu, Network, Display, System, Update, Reset, AudioSource };
+  enum class PlayContext : uint8_t { Other, HomePhone, HomeRadio };
   enum class Focus : uint8_t { Normal, Moving, Editing, Confirming };
   enum class QrState : uint8_t { NotEncoded, Ready, Unavailable };
   struct KeyState {
@@ -67,8 +68,8 @@ private:
   bool m_saver = false;
   bool m_waitForRelease = false;
   bool m_playHeld = false;
-  bool m_playStartedInRadio = false;
-  bool m_radioPlayPending = false;
+  PlayContext m_playContext = PlayContext::Other;
+  bool m_playPending = false;
   bool m_refreshNeeded = true;
   bool m_running = false;
   bool m_setupActive = false;
@@ -87,7 +88,7 @@ private:
   Key m_volumeRepeatKey = KeyCount;
   uint32_t m_volumeRepeatAt = 0;
   uint32_t m_playPressedAt = 0;
-  uint32_t m_radioPlayReleasedAt = 0;
+  uint32_t m_playReleasedAt = 0;
   uint32_t m_lastInput = 0;
   uint32_t m_lastRefresh = 0;
   uint32_t m_saverStartedAt = 0;
@@ -116,7 +117,7 @@ private:
   void press(Key key, ControlPanel* control, uint32_t now);
   bool adjustVolume(Key key, ControlPanel& control, uint32_t now);
   void repeatVolume(ControlPanel* control, uint32_t now);
-  void releasePlay(ControlPanel* control, uint32_t now, bool radioPlay);
+  void releasePlay(ControlPanel* control, uint32_t now);
   void navigate(Key key, ControlPanel* control, uint32_t now);
   void editDisplay(Key key, uint32_t now);
   void moveSelection(Key key, uint8_t count);

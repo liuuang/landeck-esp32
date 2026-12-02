@@ -609,6 +609,7 @@ bool Audio::requestHttp(const char* url, bool newPlayback, const char* user, con
 
     m_f_ssl = parsed.tls;
     _client = m_f_ssl ? static_cast<WiFiClient*>(&clientsecure) : static_cast<WiFiClient*>(&client);
+    observeHttp(HttpStage::Open, m_resumeRequested);
     if((!_client->connected() && !connectStreamHost(parsed.host.c_str(), parsed.port)) || requestCancelled()) {
         _client->stop();
         return false;
@@ -617,6 +618,8 @@ bool Audio::requestHttp(const char* url, bool newPlayback, const char* user, con
         _client->stop();
         return false;
     }
+    observeHttp(HttpStage::Sent);
+    m_observeFirstBody = m_httpObserver != nullptr;
 
     m_httpRequestUrl = std::move(parsed.url);
     if(newPlayback) strcpy(m_lastHost, m_httpRequestUrl.c_str());
@@ -645,6 +648,7 @@ bool Audio::connecttohostResume(const char* host, uint32_t startByte, bool requi
     // 断开当前连接，用 Range: bytes=startByte- 重新拉同一 URL
     if(_client && m_f_running){ _client->stop(); }
     if(m_f_running) stopSong();
+    observeHttp(HttpStage::PreviousClosed);
     m_resumeByte = startByte;
     m_resumeRequested = startByte || requireRange;
     m_requireResumeRange = requireRange;
@@ -2535,6 +2539,7 @@ bool Audio::readPlayListData() {
                 vTaskDelay(1);
                 continue;
             }
+            observeHttpBody(1);
             ++received;
             if(byte == '\n') break;
             if(byte == '\r') continue;
@@ -2561,7 +2566,6 @@ bool Audio::readPlayListData() {
             break;
         }
     }
-    if(m_f_Log) for(size_t i = 0; i < m_playlistContent.size(); ++i) log_i("pl=%i \"%s\"", int(i), m_playlistContent[i]);
     setDatamode(AUDIO_PLAYLISTDATA);
     return true;
 
@@ -3127,6 +3131,7 @@ void Audio::processWebStream() {
                     if(m_f_metadata) m_metacount -= consumed;
                 }
             }
+            observeHttpBody(consumed);
             if(m_f_chunked && consumed) m_httpChunk.consumePayload(consumed);
         }
 
@@ -3190,6 +3195,7 @@ void Audio::processWebFile() {
     int bytesAddedToBuffer = availableBytes ? _client->read(InBuff.getWritePtr(), availableBytes) : 0;
 
     if(bytesAddedToBuffer > 0) {
+        observeHttpBody(bytesAddedToBuffer);
         byteCounter  += bytesAddedToBuffer;  // Pull request #42
         if(m_f_chunked)             m_chunkcount   -= bytesAddedToBuffer;
         if(m_controlCounter == 100) audioDataCount += bytesAddedToBuffer;
@@ -3302,6 +3308,7 @@ void Audio::readWebWavBody() {
 
         const int read = _client->read(InBuff.getWritePtr(), bytes);
         if(read <= 0) break;
+        observeHttpBody(read);
         available -= read;
         m_wavLastReadMs = now;
         InBuff.bytesWritten(read);
@@ -3411,6 +3418,7 @@ void Audio::processWebStreamTS() {
         if(m_f_chunked) chunkSize = chunkedDataTransfer(&readedBytes);
         int res = _client->read(ts_packet + ts_packetPtr, ts_packetsize - ts_packetPtr);
         if(res > 0){
+            observeHttpBody(res);
             ts_packetPtr += res;
             byteCounter += res;
             if(ts_packetPtr < ts_packetsize)  return;
@@ -3544,7 +3552,9 @@ void Audio::processWebStreamHLS() {
 
         if(firstBytes){
             if(ID3WritePtr < ID3BuffSize){
-                ID3WritePtr += _client->readBytes(&ID3Buff[ID3WritePtr], ID3BuffSize - ID3WritePtr);
+                const size_t read = _client->readBytes(&ID3Buff[ID3WritePtr], ID3BuffSize - ID3WritePtr);
+                observeHttpBody(read);
+                ID3WritePtr += read;
                 return;
             }
             if(m_controlCounter < 100){
@@ -3706,6 +3716,7 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
                 responseStatus = 0;
                 continue;
             }
+            observeHttp(HttpStage::Header, responseStatus);
             if(redirect) {
                 if(!location.isEmpty() && followHttpRedirect(location)) return true;
                 goto exit;
@@ -3715,7 +3726,6 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
         }
         rhl[pos] = '\0';
 
-        if(m_f_Log) {log_i("httpResponseHeader: %s", rhl);}
 
         if(responseStatus == 0) {
             if(startsWith(rhl, "ICY ") && pos >= 7 && strncmp(rhl + 4, "200", 3) == 0) {
@@ -3899,6 +3909,7 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
             m_resumeAccepted = m_codec == CODEC_MP3 && rangeParsed &&
                 Mp3HttpRange::matchesResume(contentRange, responseStatus, m_resumeByte,
                                            m_mp3Resume.fileBytes, contentLengthSeen ? m_contentlength : 0);
+            observeHttp(HttpStage::Range, m_resumeAccepted);
             if(m_resumeAccepted){
                 m_contentlength = contentRange.total - contentRange.start;
                 m_streamType = ST_WEBFILE;
@@ -3934,7 +3945,7 @@ bool Audio::parseHttpResponseHeader() { // this is the response to a GET / reque
             if(m_f_Log) {log_i("now parse playlist");}
         }
         else{
-            AUDIO_INFO("unknown content found at: %s", m_lastHost);
+            AUDIO_INFO("Unsupported media response");
             goto exit;
         }
         return true;

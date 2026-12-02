@@ -40,6 +40,9 @@ public:
   virtual bool completed() const { return false; }
   virtual bool hasDecodedAudio() const { return false; }
   virtual uint32_t lastDecodedPcmMs() const { return 0; }
+  // Successful downstream PCM writes in the current playback generation.
+  virtual uint32_t lastOutputPcmMs() const { return 0; }
+  virtual uint32_t generation() const { return 0; }
   virtual uint32_t outputBacklogBytes() const { return 0; }
   virtual bool connectionPending() const { return false; }
   virtual bool connectionFailed() const { return false; }

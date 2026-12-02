@@ -1,4 +1,4 @@
-"""Run LAN WAV and GENA checks on a connected LanDeck. This interrupts playback."""
+"""Run LAN WAV, playlist and GENA checks on a connected LanDeck. This interrupts playback."""
 
 import argparse
 from contextlib import contextmanager
@@ -27,6 +27,7 @@ WAV_FAULT_CASES = {
     "/truncated-chunk.wav": (2, 2, 4, 2),
 }
 EVENT_PATH = "/RenderingControl/Event"
+PLAYLIST_PATH = "/queue.m3u"
 
 
 def wav_bytes(channels, width, seconds):
@@ -50,6 +51,16 @@ def fixture(address, chunked=False, wav_faults=False):
             pass
 
         def do_GET(self):
+            if self.path == PLAYLIST_PATH:
+                playlist = ("#EXTM3U\r\n#EXTINF:2,Mono\r\n./mono-u8.wav\r\n"
+                            "#EXTINF:3,Stereo\r\n/stereo-u8.wav\r\n"
+                            "#EXTINF:12,Final\r\n/music/../stereo-s16.wav\r\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/x-mpegurl")
+                self.send_header("Content-Length", str(len(playlist)))
+                self.end_headers()
+                self.wfile.write(playlist)
+                return
             if self.path not in wavs:
                 self.send_error(404)
                 return
@@ -229,11 +240,36 @@ def verify_gena(device, origin, events):
             request(device, "UNSUBSCRIBE", EVENT_PATH, {"SID": sid})
 
 
+def verify_playlist(device, origin):
+    expected = [origin + path for path in WAV_CASES]
+    observed = []
+    try:
+        soap(device, "AVTransport", "SetAVTransportURI",
+             f"<CurrentURI>{origin}{PLAYLIST_PATH}</CurrentURI><CurrentURIMetaData/>")
+        soap(device, "AVTransport", "Play", "<Speed>1</Speed>")
+        # Only observe playback from here. No SetNext or other commands drive the queue.
+        deadline = time.monotonic() + sum(params[2] for params in WAV_CASES.values()) + 15
+        while time.monotonic() < deadline:
+            state = soap(device, "AVTransport", "GetTransportInfo").findtext(".//CurrentTransportState")
+            if state == "PLAYING":
+                uri = soap(device, "AVTransport", "GetPositionInfo").findtext(".//TrackURI")
+                if uri and (not observed or observed[-1] != uri):
+                    observed.append(uri)
+                    assert observed == expected[:len(observed)], f"Unexpected queue order: {observed}"
+            elif state == "STOPPED" and observed == expected:
+                print("PASS: DLNA M3U loaded once, three tracks played in order, final STOPPED", flush=True)
+                return
+            time.sleep(0.15)
+        raise AssertionError(f"Playlist did not finish: {observed}")
+    finally:
+        soap(device, "AVTransport", "Stop")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("device", type=ipaddress.IPv4Address)
     parser.add_argument("--listen", type=ipaddress.IPv4Address, help="LAN address reachable by the device")
-    parser.add_argument("--suite", choices=("all", "gena", "wav"), default="all")
+    parser.add_argument("--suite", choices=("all", "gena", "wav", "playlist"), default="all")
     parser.add_argument("--chunked", action="store_true", help="serve WAVs using HTTP chunked transfer")
     parser.add_argument("--wav-faults", action="store_true", help="run extended/split chunk and truncated WAV cases")
     args = parser.parse_args()
@@ -246,6 +282,8 @@ def main():
             verify_gena(device, origin, events)
         if args.suite in ("all", "wav"):
             verify_wav(device, origin, args.wav_faults)
+        if args.suite == "playlist":
+            verify_playlist(device, origin)
 
 
 if __name__ == "__main__":

@@ -56,7 +56,7 @@ void Player::flushRing(uint32_t generation, const char* why) {
   m_starve = 0;
   m_dac.clear();
   m_src->reportOutput(generation, 0, 0);
-  LOGD("[PLAY] 清缓冲（flush: %s）\n", why);
+  LOGD("[TL] us=%u gen=%u stage=pcm_cleared reason=%s\n", (unsigned)micros(), (unsigned)generation, why);
 }
 
 // 仅重算参数或采样率改变的 RBJ 滤波器。
@@ -289,6 +289,9 @@ void Player::outTaskFn() {
   const uint32_t cap = min(m_cfg.blockFrames ? m_cfg.blockFrames : 512u, 512u);
   uint32_t deliveredEof = 0;
   uint32_t lastPcmWriteMs = 0;
+#if LOG_LEVEL >= 2
+  uint32_t firstWriteGeneration = 0;
+#endif
   bool pcmInDma = false;
   uint32_t lastPassUs = 0;
   uint32_t blockPeak = 0;
@@ -378,8 +381,9 @@ void Player::outTaskFn() {
       if (avail >= startBytes || (avail && (eof || offline || stalled || failed))) {
         m_playing = true;
         m_starve = 0;
-        LOGD("[PLAY] 起播（start）ring=%uB（缓冲水位, %.0fms）\n", (unsigned)avail,
-             (double)(avail / (double)(m_sr * 4) * 1000.0));
+        LOGD("[TL] us=%u gen=%u stage=output_ready bytes=%u rate=%u water_ms=%u drain=%u\n",
+             (unsigned)micros(), (unsigned)generation, (unsigned)avail, (unsigned)m_sr.load(),
+             (unsigned)refillMs, (unsigned)(avail < startBytes));
       } else {
         m_src->reportOutput(generation, 0, avail);
         m_dac.writeZeros(1024, 10);          // 维持 DMA 连续
@@ -460,6 +464,10 @@ void Player::outTaskFn() {
     const uint32_t offset = pending.offset();
     const int16_t* samples = blk + offset * 2;
     const uint32_t written = m_dac.write(samples, requested, 20) / 4;
+#if LOG_LEVEL >= 2
+    const bool firstWrite = written && generation != firstWriteGeneration && generation == m_src->generation();
+    const uint32_t firstWriteUs = firstWrite ? micros() : 0;
+#endif
     if (written < requested) m_shortWrites++;
     if (!written) m_zeroWrites++;
     if (written) {
@@ -474,6 +482,11 @@ void Player::outTaskFn() {
     m_src->reportOutput(generation, written, backlog ? backlog : uint32_t(pcmInDma) * 4);
 
 #if LOG_LEVEL >= 2
+    if (firstWrite) {
+      firstWriteGeneration = generation;
+      LOGD("[TL] us=%u gen=%u stage=first_i2s_write frames=%u\n", (unsigned)firstWriteUs,
+           (unsigned)generation, (unsigned)written);
+    }
     if (millis() - m_statMs >= 1000) {
       m_statMs = millis();
       uint32_t u = m_under - m_s0;  m_s0 = m_under;

@@ -17,6 +17,20 @@ Run python test/dlna_reconnect_test.py separately to inject multicast bind
 failure and same-address Wi-Fi recovery into the production control loop.
 The fixture checks whether playback can resume, the previous SID is rejected,
 and the next subscriber receives initial and playing events before SSDP recovers.
+The radio output fixture builds the production SourceURL, Player, PCMBuf and
+I2SDAC. It replaces the codec and driver boundary to inject partial/zero
+writes and check terminal drain. The DLNA control fixture covers the retry
+budget, stopped output, different owners and Wi-Fi recovery.
+The front-panel fixture builds production FrontPanel with fake GPIO, millis,
+OLED and control adapters. To reproduce its red/green results with the same
+fixture, run test/front_panel_regression_test.py with --source-root pointed
+at the pre-fix snapshot and then run it with the default source root.
+
+Run python test/playback_latency_test.py for a timed localhost TCP test using
+the fixed WAV/M3U fixtures, a paced live WAV and an MP3 206 response. The host
+HTTP timings use a real monotonic clock. The separate production WAV decoder
+measurement starts with an available body prefix and captures PCM in memory.
+Use --source-root for a pre-fix decoder comparison and --raw to save samples.
 
 Run python test/ota_role_migration_test.py from an MSVC Developer Command
 Prompt on Windows or a shell with a C++17 compiler on other systems. Pass
@@ -49,6 +63,10 @@ RenderingControl subscription. It serves silent WAVs and checks completion
 time, advertised duration, fresh SIDs, stale requests and live NOTIFY traffic.
 Use --suite wav or --suite gena to run one part of the check. Add --chunked to
 serve the WAVs with HTTP chunked transfer instead of Content-Length.
+
+Use `--suite playlist` with firmware that supports song playlists. It casts one
+M3U containing three WAV tracks and then only polls state. The device must play
+all three in order and finish on its own.
 Use --suite wav --wav-faults to serve chunk extensions with a split size line
 and three truncated inputs. These cases check the terminal transport error
 and the duration and position of the audio that actually played.

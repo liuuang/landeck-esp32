@@ -1,4 +1,4 @@
-"""Exercise production Settings and the OTA install gate on the host."""
+"""Exercise production Settings, OTA staging and install gates, and release HTTP limits."""
 
 import argparse
 import os
@@ -10,6 +10,7 @@ import tempfile
 
 PROJECT = Path(__file__).resolve().parent.parent
 FIXTURE = PROJECT / "test" / "ota_role_migration"
+OTA_SOURCE = PROJECT / "src" / "firmware_update.cpp"
 
 
 def build_fixture(compiler, work, fixture, default_role):
@@ -62,14 +63,20 @@ def check_roles(work, images):
 
 
 def check_install_gate(compiler, work):
-    # Compile the actual scheduling methods without the ESP HTTP client, timer
-    # and flash I/O. If their signatures or placement change, refresh the slice.
-    source = (PROJECT / "src" / "firmware_update.cpp").read_text(encoding="utf-8")
+    # Compile the actual manifest parsing, upload staging and scheduling without
+    # the ESP TLS client, flash I/O or cryptographic library.
+    source = OTA_SOURCE.read_text(encoding="utf-8")
     gate = source[source.index("bool FirmwareUpdate::installAllowed()"):
                   source.index("void FirmwareUpdate::workerEntry(")]
     due = source[source.index("bool due("):source.index("bool parseVersion(")]
+    versions = source[source.index("bool parseVersion("):source.index("String httpsOrigin(")]
+    manifest = source[source.index("bool readField("):source.index("bool usableSlot(")]
+    upload = source[source.index("bool FirmwareUpdate::localUploadAvailable()"):
+                    source.index("void FirmwareUpdate::begin(")]
+    install = source[source.index("void FirmwareUpdate::installRelease() {"):]
     constants = re.findall(r"^constexpr (?:uint32_t|time_t) \w+ = [^;]+;", source, re.M)
-    (work / "install_gate_methods.inc").write_text("\n".join([*constants, due, gate]), encoding="utf-8")
+    methods = [*constants, due, versions, manifest, upload, gate, install]
+    (work / "install_gate_methods.inc").write_text("\n".join(methods), encoding="utf-8")
     (work / "esp_ota_ops.h").touch()
     (work / "esp_timer.h").write_text("using esp_timer_handle_t = void*;\n", encoding="ascii")
     for default_role in (1, 2):
@@ -79,10 +86,35 @@ def check_install_gate(compiler, work):
         subprocess.run([str(exe)], cwd=device, check=True)
 
 
+def check_release_http_buffers():
+    source = OTA_SOURCE.read_text(encoding="utf-8")
+
+    def constant(name):
+        match = re.search(rf"\b{re.escape(name)}\s*=\s*(\d+)\s*;", source)
+        assert match, f"Missing numeric OTA constant {name}"
+        return int(match.group(1))
+
+    def buffer_size(field):
+        match = re.search(rf"\bconfig\.{field}\s*=\s*(\w+)\s*;", source)
+        assert match, f"OTA must override the ESP-IDF default for {field}"
+        value = match.group(1)
+        return int(value) if value.isdecimal() else constant(value)
+
+    # GitHub's signed redirect Location began 256 bytes into the response and
+    # exceeded the ESP-IDF 4.4 default of 512 bytes. Exercise the full URL cap.
+    origin = "https://release-assets.githubusercontent.com"
+    target = "/github-production-release-asset/asset?sig="
+    target += "x" * (constant("kMaxReleaseUrlLength") - len(origin + target))
+    assert buffer_size("buffer_size") >= 256 + len(f"Location: {origin}{target}\r\n")
+    assert buffer_size("buffer_size_tx") > len(f"GET {target} HTTP/1.1\r\n")
+    print("PASS: HTTP receive and transmit buffers fit signed release redirects", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cxx", default="cl" if os.name == "nt" else "c++")
     args = parser.parse_args()
+    check_release_http_buffers()
     with tempfile.TemporaryDirectory(prefix="landeck-role-") as temp:
         work = Path(temp)
         images = {role: build_fixture(args.cxx, work, "role_fixture", role) for role in (0, 1, 2)}

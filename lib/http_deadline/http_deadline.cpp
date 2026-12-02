@@ -14,6 +14,8 @@
 
 namespace {
 constexpr uint32_t kRequestTimeoutMs = 15000;
+constexpr uint32_t kLargeUploadTimeoutMs = 120000;
+constexpr uint32_t kRejectedUploadCloseMs = 250;
 constexpr uint32_t kClientYieldIdleMs = 750;
 constexpr uint32_t kRawYieldIdleMs = 3000;
 constexpr size_t kHeaderLimit = 12 * 1024;
@@ -71,7 +73,7 @@ const http_parser_settings DeadlineWebServer::s_callbacks = [] {
 }();
 
 bool DeadlineWebServer::expired() const {
-  return millis() - _statusChange >= kRequestTimeoutMs;
+  return millis() - _statusChange >= (m_largeRawRequest ? kLargeUploadTimeoutMs : kRequestTimeoutMs);
 }
 
 bool DeadlineWebServer::acceptClient() {
@@ -103,6 +105,9 @@ bool DeadlineWebServer::acceptClient() {
   m_receivedBytes = false;
   m_messageComplete = false;
   m_replyStarted = false;
+  m_largeRawRequest = false;
+  m_earlyUploadRejection = false;
+  m_rawUploadError = nullptr;
   m_replyFailed = false;
   return true;
 }
@@ -186,28 +191,33 @@ bool DeadlineWebServer::finishHeaders() {
     }
   }
 
+  const bool raw = _currentHandler && _currentHandler->canRaw(_currentUri);
+  const bool largeUpload = raw && _currentHandler == m_largeRawHandler;
   const int separator = m_contentType.indexOf(';');
   if (separator >= 0) m_contentType.remove(separator);
   m_contentType.trim();
   m_contentType.toLowerCase();
   if (m_contentType.startsWith("multipart/")) {
     m_rejectCode = 415;
+    m_earlyUploadRejection = largeUpload;
     return false;
   }
 
-  const bool raw = _currentHandler && _currentHandler->canRaw(_currentUri);
+  const size_t bodyLimit = largeUpload ? m_largeRawLimit : raw ? kRawLimit : kFormLimit;
   const uint64_t length = m_parser.flags & F_CONTENTLENGTH ? m_parser.content_length : 0;
-  if (length > (raw ? kRawLimit : kFormLimit)) {
+  if (length > bodyLimit) {
     m_rejectCode = 413;
+    m_earlyUploadRejection = largeUpload;
     return false;
   }
+  m_largeRawRequest = largeUpload;
   _clientContentLength = static_cast<int>(length);
   if (raw) {
     if (!parseArguments()) return false;
     _currentRaw.reset(new (std::nothrow) HTTPRaw{});
     if (_currentRaw) {
       rawEvent(RAW_START);
-      return true;
+      return !m_rawUploadError;
     }
   } else if (length == 0 || m_body.reserve(_clientContentLength)) {
     return true;
@@ -224,6 +234,7 @@ bool DeadlineWebServer::receiveBody(const char* bytes, size_t length) {
       _currentRaw->currentSize = chunk;
       _currentRaw->totalSize += chunk;
       rawEvent(RAW_WRITE);
+      if (m_rawUploadError) return false;
       bytes += chunk;
       length -= chunk;
     }
@@ -280,6 +291,11 @@ void DeadlineWebServer::dispatch() {
 void DeadlineWebServer::sendParseError() {
   if (m_rawPending) rawEvent(RAW_ABORTED);
   m_replyStarted = true;
+  m_earlyUploadRejection |= m_largeRawRequest;
+  if (m_rawUploadError) {
+    send(m_rejectCode, "text/plain; charset=utf-8", m_rawUploadError);
+    return;
+  }
   switch (m_rejectCode) {
     case 413: send(413, "text/plain", "Request body too large"); break;
     case 414: send(414, "text/plain", "Request target too long"); break;
@@ -298,8 +314,9 @@ size_t DeadlineWebServer::_currentClientWrite(const char* bytes, size_t length) 
     if (result > 0) {
       sent = static_cast<size_t>(result);
       m_lastProgressAt = millis();
+    } else if (result < 0 && !tryAgain()) {
+      m_replyFailed = true;
     }
-    else if (result < 0 && !tryAgain()) m_replyFailed = true;
   }
   const size_t remaining = length - sent;
   if (m_replyFailed || remaining == 0) return sent;
@@ -332,26 +349,44 @@ size_t DeadlineWebServer::_currentClientWrite_P(PGM_P bytes, size_t length) {
 }
 
 void DeadlineWebServer::drainReply() {
-  if (m_replyFailed || m_replySize == m_replySent || expired()) {
+  if (m_replyFailed || expired()) {
     finishClient();
     return;
   }
-  const size_t length = std::min(m_replySize - m_replySent, kWriteSlice);
-  const int result = lwip_send(_currentClient.fd(), m_reply + m_replySent, length, MSG_DONTWAIT);
-  if (result < 0 && !tryAgain()) {
-    finishClient();
-  } else if (result > 0) {
+  if (m_replySize != m_replySent) {
+    const size_t length = std::min(m_replySize - m_replySent, kWriteSlice);
+    const int result = lwip_send(_currentClient.fd(), m_reply + m_replySent, length, MSG_DONTWAIT);
+    if (result <= 0) {
+      if (result < 0 && !tryAgain()) finishClient();
+      else yieldIdleClient();
+      return;
+    }
     m_lastProgressAt = millis();
     m_replySent += static_cast<size_t>(result);
-    if (m_replySent == m_replySize) finishClient();
+    if (m_replySent != m_replySize) return;
+  }
+
+  // lwIP can reset a fully closed socket while unread upload bytes remain.
+  if (m_earlyUploadRejection && lwip_shutdown(_currentClient.fd(), SHUT_WR) == 0) {
+    _currentStatus = HC_WAIT_CLOSE;
+    _statusChange = millis();
   } else {
-    yieldIdleClient();
+    finishClient();
   }
 }
 
 void DeadlineWebServer::handleClient() {
   if (_currentStatus == HC_NONE && !acceptClient()) {
     if (_nullDelay) delay(1);
+    return;
+  }
+  if (_currentStatus == HC_WAIT_CLOSE) {
+    if (millis() - _statusChange >= kRejectedUploadCloseMs) {
+      finishClient();
+    } else {
+      const int received = lwip_recv(_currentClient.fd(), m_input, sizeof(m_input), MSG_DONTWAIT);
+      if (received == 0 || (received < 0 && !tryAgain())) finishClient();
+    }
     return;
   }
   if (expired()) {
@@ -363,7 +398,7 @@ void DeadlineWebServer::handleClient() {
     return;
   }
 
-  const int received = lwip_recv(_currentClient.fd(), m_input, sizeof(m_input), MSG_DONTWAIT);
+  const int received = lwip_recv(_currentClient.fd(), m_input, kReadSlice, MSG_DONTWAIT);
   if (received <= 0) {
     if (received == 0 || !tryAgain() || (!m_receivedBytes && millis() - _statusChange >= HTTP_MAX_DATA_WAIT)) {
       finishClient();
@@ -374,6 +409,8 @@ void DeadlineWebServer::handleClient() {
   }
   m_receivedBytes = true;
   m_lastProgressAt = millis();
+  // Arduino String::concat reads the byte after each parser fragment.
+  m_input[received] = '\0';
   const size_t parsed = http_parser_execute(&m_parser, &s_callbacks, m_input, received);
   if (expired()) {
     finishClient();

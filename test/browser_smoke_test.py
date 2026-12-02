@@ -1,11 +1,14 @@
 """Run embedded device JavaScript against local browser fixtures."""
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+from threading import Thread
 from urllib.parse import parse_qs, urlparse
 
 import cv2
@@ -65,7 +68,7 @@ def check_narrow_layout(page, key_target):
         page.evaluate("size => { document.documentElement.style.fontSize = size; }", font_size)
         result = page.evaluate("""() => {
           const root = document.documentElement;
-          const controls = [...document.querySelectorAll('main button, main .button, main input, main select')];
+          const controls = [...document.querySelectorAll('main button, main .button, main input, main select, main textarea')];
           const visible = controls.filter(control => !control.closest('details:not([open])') &&
                                                      control.getBoundingClientRect().height > 0);
           const sizes = visible.map(control => {
@@ -279,6 +282,7 @@ def check_playback(page):
         <p id='playback-state'></p><p id='playback-progress'></p>
         <p id='playback-message'></p><p id='playback-connection' hidden>Retrying</p>
         <div id='playback-station' hidden><span id='selected-station'></span></div>
+        <div id='playback-playlist' hidden><span id='playlist-current-track'></span></div>
         </section>
         <div id='playback-phone-guide'>Connect to the same network</div>
         <div id='radio-catalog' data-daily='true' hidden>Stations</div>
@@ -387,6 +391,126 @@ def check_playback(page):
     expect(page.locator("#playback-state")).to_have_text("缓冲中")
     expect(page.locator("#playback-progress")).to_have_text("0:12 / 0:40")
     expect(page.locator("#playback-phone-guide")).to_be_hidden()
+    playlist_row = page.locator("#playback-playlist")
+    expect(playlist_row).to_be_hidden()
+    first = '1 / 2 · 第一首 <b>标题</b>'
+    status.update(status="已停止", playlistTrack=first)
+    expect(playlist_row).to_be_visible()
+    expect(playlist_row).to_have_text(first)
+    expect(page.locator("#playback-phone-guide")).to_be_hidden()
+    status["playlistTrack"] = "2 / 2 · 第二首"
+    expect(playlist_row).to_have_text("2 / 2 · 第二首")
+    status["playlistTrack"] = ""
+    expect(playlist_row).to_be_hidden()
+    expect(page.locator("#playback-phone-guide")).to_be_visible()
+
+
+def playlist_fixture():
+    source = "lib/control/playlist_web.cpp"
+    return fixture_document(
+        cpp_literal_group(source, '"<section><form id=\'playlist-form\'') + "32768"
+        + cpp_literal_group(source, '"\'></textarea></label>') + "128"
+        + cpp_literal_group(source, '" 首。</p><div') + "muted"
+        + cpp_literal_group(source, '"\' role=\'status\'>')
+        + cpp_literal_group(source, '"</p></form></section><script')
+    )
+
+
+def check_playlist(page):
+    source = "lib/control/playlist_web.cpp"
+    fixture = playlist_fixture()
+    script = firmware_script(source, "JS")
+    policy = cpp_literal_group(source, '"default-src \'none\'; script-src \'self\'; connect-src \'self\'; style-src')
+    playlist = ("#EXTM3U\n#EXTINF:30,第一首\nhttps://example.invalid/1.mp3?x=a+b&y=%20\n"
+                "https://example.invalid/2.mp3\n")
+    hls = "#EXTM3U\n#EXT-X-TARGETDURATION:10\nhttps://example.invalid/segment.ts"
+    failure = "这是 HLS 流媒体清单，请选择歌曲歌单。"
+    submissions = []
+
+    def route(request):
+        url = urlparse(request.request.url)
+        method = request.request.method
+        if url.path == "/playback/playlist" and method == "GET":
+            request.fulfill(content_type="text/html; charset=utf-8", body=fixture,
+                            headers={"Content-Security-Policy": policy})
+        elif url.path == "/assets/playlist.js":
+            request.fulfill(content_type="application/javascript; charset=utf-8", body=script)
+        elif url.path == "/playback/playlist" and method == "POST":
+            assert url.query == "async=1"
+            assert request.request.headers["content-type"].startswith("text/plain")
+            body = request.request.post_data
+            submissions.append(body)
+            if body == hls:
+                request.fulfill(status=400, content_type="text/plain; charset=utf-8", body=failure)
+            else:
+                assert body == playlist
+                request.fulfill(status=204)
+        elif url.path == "/":
+            request.fulfill(content_type="text/html; charset=utf-8", body=fixture_document(""))
+        else:
+            request.fulfill(status=404)
+
+    page.route(ORIGIN + "/**", route)
+    page.goto(ORIGIN + "/playback/playlist")
+    file = page.get_by_label("歌单文件")
+    contents = page.get_by_label("歌单内容")
+    play = page.get_by_role("button", name="导入并播放")
+    feedback = page.locator("#playlist-feedback")
+    expect(file).to_be_visible()
+    check_narrow_layout(page, file)
+    play.click()
+    assert not submissions
+    contents.fill("新" * 11000)
+    play.click()
+    expect(feedback).to_have_text("歌单内容超过 32 KB。")
+    assert not submissions
+    contents.fill(hls)
+    play.click()
+    expect(feedback).to_have_text(failure)
+    expect(contents).to_have_value(hls)
+    file.set_input_files({"name": "too-large.m3u", "mimeType": "text/plain", "buffer": b"a" * 32769})
+    expect(feedback).to_have_text("歌单文件超过 32 KB。")
+    assert submissions == [hls]
+    file.set_input_files({"name": "two-songs.m3u8", "mimeType": "audio/mpegurl",
+                          "buffer": ("\ufeff" + playlist.replace("\n", "\r\n")).encode("utf-8")})
+    expect(contents).to_have_value(playlist)
+    play.click()
+    expect(page).to_have_url(ORIGIN + "/")
+    assert submissions == [hls, playlist]
+
+
+def check_playlist_without_script(page):
+    playlist = "https://example.invalid/1.mp3?x=a+b&y=%20\nhttps://example.invalid/2.mp3"
+    submissions = []
+
+    class PlaylistEndpoint(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.path not in ("/playback/playlist", "/"):
+                self.send_error(404)
+                return
+            body = (playlist_fixture() if self.path == "/playback/playlist" else fixture_document("")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            submissions.append((self.path, self.headers.get_content_type(), self.rfile.read(length).decode("utf-8")))
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+
+    with local_http_fixture(PlaylistEndpoint) as origin:
+        page.goto(origin + "/playback/playlist")
+        expect(page.get_by_label("歌单文件")).to_be_hidden()
+        page.get_by_label("歌单内容").fill(playlist)
+        page.get_by_role("button", name="导入并播放").click()
+        expect(page).to_have_url(origin + "/")
+    assert submissions == [("/playback/playlist", "text/plain", "playlist=" + playlist.replace("\n", "\r\n") + "\r\n")]
 
 
 def check_direct_url(page):
@@ -580,21 +704,131 @@ def check_tuning_volume(page):
     assert state["volume"] == final_volume
 
 
+@contextmanager
+def local_http_fixture(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def firmware_upload_fixture(requests):
+    responses = iter(((422, "签名未通过验证。"), (202, "已接收固件更新。")))
+
+    class UploadEndpoint(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            requests.append((self.path, self.headers, self.rfile.read(length)))
+            status, message = next(responses)
+            body = message.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return local_http_fixture(UploadEndpoint)
+
+
+def check_firmware_upload(page):
+    requests = []
+    with firmware_upload_fixture(requests) as origin:
+        exercise_firmware_upload(page, origin, requests)
+
+
+def exercise_firmware_upload(page, origin, requests):
+    script = firmware_script("src/web_assets/firmware_upload_script.h", "LANDECKJS")
+    source = "src/device_web.cpp"
+    markup = cpp_literal_group(source, '"<form id=\'firmware-upload\'')
+    fixture = fixture_document(f"<section>{markup}</section>")
+    policy = cpp_literal_group(source, '"default-src \'none\'; script-src \'self\'; connect-src \'self\'; style-src')
+    page.route(origin + "/update", lambda route: route.fulfill(
+        content_type="text/html; charset=utf-8", headers={"Content-Security-Policy": policy}, body=fixture))
+    page.route(origin + "/assets/firmware-upload.js", lambda route: route.fulfill(
+        content_type="application/javascript; charset=utf-8", body=script))
+    page.route(origin + "/update/upload", lambda route: route.abort("connectionreset"), times=1)
+    page.goto(origin + "/update")
+    manifest = page.get_by_label("发布清单（manifest.txt）")
+    signature = page.get_by_label("清单签名（manifest.sig）")
+    firmware = page.get_by_label("固件应用（firmware.bin）")
+    submit = page.get_by_role("button", name="上传固件")
+    feedback = page.get_by_role("status")
+    progress = page.locator("#firmware-upload-progress")
+    result = page.get_by_role("link", name="查看更新状态")
+    expect(submit).to_be_disabled()
+
+    def select(locator, filename, contents):
+        locator.set_input_files({"name": filename, "mimeType": "application/octet-stream", "buffer": contents})
+
+    manifest_bytes = b"test release manifest " * 14
+    signature_bytes = b"\x30\x00\x80\xff"
+    firmware_bytes = b"\xe9\x00\x00signed firmware payload\x00"
+    select(manifest, "manifest.txt", b"x" * 512)
+    expect(feedback).to_contain_text("511 字节")
+    select(manifest, "manifest.txt", manifest_bytes)
+    select(signature, "manifest.sig", b"")
+    expect(feedback).to_contain_text("81 字节")
+    select(signature, "manifest.sig", signature_bytes)
+    expect(submit).to_be_disabled()
+    select(firmware, "firmware.bin", b"\xe9" * (3 * 1024 * 1024 + 1))
+    expect(feedback).to_contain_text("3 MiB")
+    expect(submit).to_be_disabled()
+    select(firmware, "firmware.bin", firmware_bytes)
+    expect(submit).to_be_enabled()
+
+    # Observe progress visibility as soon as submission starts.
+    assert submit.evaluate("button => { button.click(); return !document.querySelector('progress').hidden; }")
+    expect(feedback).to_contain_text("连接中断")
+    expect(progress).to_be_hidden()
+    expect(submit).to_be_enabled()
+    expect(result).to_have_attribute("href", "/update")
+    submit.click()
+    expect(feedback).to_have_text("签名未通过验证。")
+    expect(submit).to_be_enabled()
+    submit.click()
+    expect(feedback).to_have_text("已接收固件更新。")
+    assert progress.evaluate("element => element.value") == 100
+    expect(submit).to_be_disabled()
+    expect(result).to_be_visible()
+    for field in (manifest, signature, firmware):
+        assert field.evaluate("input => input.files.length") == 0
+    expected = len(manifest_bytes).to_bytes(2, "big") + len(signature_bytes).to_bytes(2, "big")
+    expected += manifest_bytes + signature_bytes + firmware_bytes
+    assert len(requests) == 2
+    for path, headers, body in requests:
+        assert path == "/update/upload"
+        assert headers["Origin"] == origin
+        assert headers["Sec-Fetch-Site"] == "same-origin"
+        assert headers["Content-Type"] == "application/octet-stream"
+        assert int(headers["Content-Length"]) == len(expected)
+        assert body == expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", help="installed Playwright browser channel such as msedge")
     options = parser.parse_args()
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=options.channel)
-        for check in (check_wifi, check_playback, check_direct_url, check_tuning_volume):
-            page = browser.new_page(viewport={"width": 320, "height": 844}, is_mobile=True, has_touch=True)
+        for check in (check_wifi, check_playback, check_direct_url, check_playlist, check_playlist_without_script,
+                      check_tuning_volume, check_firmware_upload):
+            page = browser.new_page(viewport={"width": 320, "height": 844}, is_mobile=True, has_touch=True,
+                                    java_script_enabled=check is not check_playlist_without_script)
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             check(page)
             assert not errors, errors
             page.close()
         browser.close()
-    print("PASS: Wi-Fi, daily playback, tuning volume and direct URL workflows, 320 px reflow, 200% text and keyboard focus")
+    print("PASS: Wi-Fi, daily playback, tuning volume, direct URL, playlist and signed firmware upload workflows, "
+          "320 px reflow, 200% text and keyboard focus")
 
 
 if __name__ == "__main__":

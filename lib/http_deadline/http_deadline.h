@@ -10,6 +10,15 @@ public:
 
   void handleClient() override;
   void close() override;
+  void setLargeRawUpload(RequestHandler& handler, size_t bodyLimit) {
+    m_largeRawHandler = &handler;
+    m_largeRawLimit = bodyLimit;
+  }
+  // Call from a RAW_START or RAW_WRITE handler with a static error message.
+  void rejectRawUpload(int status, const char* message) {
+    m_rejectCode = status;
+    m_rawUploadError = message;
+  }
 
 protected:
   size_t _currentClientWrite(const char* bytes, size_t length) override;
@@ -20,7 +29,7 @@ private:
   static constexpr size_t kReadSlice = 2048;
 
   http_parser m_parser{};
-  char m_input[kReadSlice];
+  char m_input[kReadSlice + 1];
   String m_target;
   String m_headerName;
   String m_headerValue;
@@ -35,6 +44,11 @@ private:
   bool m_messageComplete = false;
   bool m_replyStarted = false;
   bool m_rawPending = false;
+  RequestHandler* m_largeRawHandler = nullptr;
+  size_t m_largeRawLimit = 0;
+  bool m_largeRawRequest = false;
+  bool m_earlyUploadRejection = false;
+  const char* m_rawUploadError = nullptr;
 
   uint8_t* m_reply = nullptr;
   size_t m_replyCapacity = 0;

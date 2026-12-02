@@ -2,15 +2,16 @@
 
 #include <Arduino.h>
 
+class DeadlineWebServer;
 class FirmwareUpdate;
 class Settings;
-class WebServer;
 class WifiMgr;
 class SaverImportHandler;
+class FirmwareUploadHandler;
 
 class DeviceWeb {
 public:
-  DeviceWeb(WebServer& web, Settings& settings, WifiMgr& wifi, FirmwareUpdate& update);
+  DeviceWeb(DeadlineWebServer& web, Settings& settings, WifiMgr& wifi, FirmwareUpdate& update);
   void begin();
   void setLanHostname(const String& hostname);
   void setDiagnostics(void (*details)(String&)) { m_diagnostics = details; }
@@ -24,6 +25,7 @@ public:
 
 private:
   friend class SaverImportHandler;
+  friend class FirmwareUploadHandler;
   enum class LoginProtection : uint8_t { Off, On, Unavailable };
 
   struct Session {
@@ -32,7 +34,7 @@ private:
     uint64_t seenAt = 0;
   };
 
-  WebServer& m_web;
+  DeadlineWebServer& m_web;
   Settings& m_settings;
   WifiMgr& m_wifi;
   FirmwareUpdate& m_update;
@@ -91,4 +93,5 @@ private:
   void importSaver(const uint8_t* payload, size_t size, int failure, bool returnRow);
   void updatePage();
   void updateAction(bool manual);
+  int firmwareUploadAccess(const char*& message);
 };

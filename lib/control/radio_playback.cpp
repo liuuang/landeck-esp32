@@ -74,6 +74,7 @@ bool ControlPanel::stepRadioStation(int direction) {
 }
 
 void ControlPanel::requestRadioPlayback() {
+  cancelPlaylistFetch();
   const bool releasePhone = !m_radioSelected && m_origin != PlaybackOrigin::Radio && !m_lastURI.isEmpty();
   if (!m_lastURI.isEmpty() && !m_userStopped) stopPlayback();
   else resetRadioRecovery();
@@ -94,12 +95,14 @@ void ControlPanel::resetRadioRecovery() {
   m_radioPcmDeadline = 0;
   m_radioStableSince = 0;
   m_radioRecoveryPcm = 0;
+  m_radioDrainSince = 0;
 }
 
 void ControlPanel::failRadio(uint32_t now, const char* reason) {
+  const uint32_t generation = m_src->generation();
   stopPlayback();
   m_radioFailed = true;
-  LOGW("[RADIO] %lu ms stopped: %s (%s)\n", (unsigned long)now,
+  LOGW("[RADIO] gen=%u %lu ms stopped: %s (%s)\n", unsigned(generation), (unsigned long)now,
        reason, m_radio->selectedId().c_str());
 }
 
@@ -116,12 +119,40 @@ void ControlPanel::retryRadio(uint32_t now, const char* reason) {
   m_radioPcmDeadline = 0;
   m_radioStableSince = 0;
   m_radioRecoveryPcm = 0;
+  m_radioDrainSince = 0;
   m_transitionUntil = 0;
+  const uint32_t generation = m_src->generation();
   m_src->stop();
   sendClrAll();
-  LOGD("[RADIO] %lu ms station=%s: %s; retry in %lu ms (%u/%u)\n",
-       (unsigned long)now, m_radio->selectedId().c_str(), reason,
+  LOGD("[RADIO] gen=%u %lu ms station=%s: %s; retry in %lu ms (%u/%u)\n",
+       unsigned(generation), (unsigned long)now, m_radio->selectedId().c_str(), reason,
        (unsigned long)delayMs, unsigned(m_radioRetryCount + 1), unsigned(MaxRadioRetries));
+}
+
+bool ControlPanel::radioOutputDraining(uint32_t now, bool terminal) {
+  const uint32_t backlog = m_src->outputBacklogBytes();
+  bool busy = backlog != 0;
+  if (m_player) {
+    const auto output = m_player->stats();
+    // Terminal states drain below-watermark samples. A decoder stall can leave
+    // residual samples waiting for refill, so only protect active output there.
+    busy = output.pendingBytes || (terminal ? busy || output.ringBytes : output.playing);
+  }
+  if (!busy) {
+    m_radioDrainSince = 0;
+    return false;
+  }
+  if (!m_radioDrainSince) m_radioDrainSince = now ? now : 1;
+  const uint32_t lastWrite = m_src->lastOutputPcmMs();
+  if (int32_t(now - m_radioDrainSince) < int32_t(RadioLocalStallMs) ||
+      (lastWrite && int32_t(now - lastWrite) < int32_t(RadioLocalStallMs))) return true;
+
+  // A short write counts as progress. A retained zero-write block cannot
+  // prevent recovery forever when the output task no longer consumes it.
+  m_radioDrainSince = 0;
+  LOGW("[RADIO] gen=%u %lu ms output drain stalled (backlog=%u B)\n",
+       unsigned(m_src->generation()), (unsigned long)now, unsigned(backlog));
+  return false;
 }
 
 void ControlPanel::tickRadio() {
@@ -180,17 +211,12 @@ void ControlPanel::tickRadio() {
   const bool stalled = lastPcm && pcmAge >= int32_t(m_player ? RadioLocalStallMs : RadioStallMs);
   if (failed || stalled) {
     m_radioStableSince = m_radioRecoveryPcm = 0;
-    const auto backlog = m_src->outputBacklogBytes();
-    if (failed || !m_player) {
-      if (backlog) return;
-    } else {
-      // A few silent, below-watermark frames can linger while the output waits to refill.
-      const auto output = m_player->stats();
-      if (output.playing || output.pendingBytes || m_src->lastDecodedPcmMs() != lastPcm) return;
-    }
+    if (!failed && m_src->lastDecodedPcmMs() != lastPcm) return;
+    if (radioOutputDraining(now, failed)) return;
     retryRadio(now, failed ? "connection lost" : "no decoded PCM");
     return;
   }
+  m_radioDrainSince = 0;
   if (!m_radioRetryCount || !lastPcm) return;
 
   if (pcmAge >= int32_t(RadioRecoveryPcmGapMs)) {
@@ -204,7 +230,7 @@ void ControlPanel::tickRadio() {
   m_radioRecoveryPcm = lastPcm;
   if (int32_t(lastPcm - m_radioStableSince) >= int32_t(RadioStableMs)) {
     m_radioRetryCount = 0;
-    LOGD("[RADIO] %lu ms station=%s: stable PCM, retry budget restored\n",
-         (unsigned long)now, m_radio->selectedId().c_str());
+    LOGD("[RADIO] gen=%u %lu ms station=%s: stable PCM, retry budget restored\n",
+         unsigned(m_src->generation()), (unsigned long)now, m_radio->selectedId().c_str());
   }
 }

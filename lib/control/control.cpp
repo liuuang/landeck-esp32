@@ -104,23 +104,23 @@ const char g_descTmpl[] = R"XML(
       <service>
         <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
         <serviceId>urn:upnp-org:serviceId:AVTransport</serviceId>
+        <SCPDURL>/AVTransport/scpd.xml</SCPDURL>
         <controlURL>/AVTransport/Control</controlURL>
         <eventSubURL>/AVTransport/Event</eventSubURL>
-        <SCPDURL>/AVTransport/scpd.xml</SCPDURL>
       </service>
       <service>
         <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
         <serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId>
+        <SCPDURL>/ConnectionManager/scpd.xml</SCPDURL>
         <controlURL>/ConnectionManager/Control</controlURL>
         <eventSubURL>/ConnectionManager/Event</eventSubURL>
-        <SCPDURL>/ConnectionManager/scpd.xml</SCPDURL>
       </service>
       <service>
         <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
         <serviceId>urn:upnp-org:serviceId:RenderingControl</serviceId>
+        <SCPDURL>/RenderingControl/scpd.xml</SCPDURL>
         <controlURL>/RenderingControl/Control</controlURL>
         <eventSubURL>/RenderingControl/Event</eventSubURL>
-        <SCPDURL>/RenderingControl/scpd.xml</SCPDURL>
       </service>
     </serviceList>
   </device>
@@ -322,19 +322,20 @@ void ControlPanel::loop() {
   }
   expireTuningPreview();
   m_server.handleClient();
+  pollPlaylistFetch();
   if (!playbackBlocked() && m_role != DeviceRole::Slave) {
     handleSearch();
     sendPendingInitialEvents();  // SUBSCRIBE 后补发 SEQ 0 的初始状态
     pollPlaybackRecovery();
     if (!panelPlaybackRecovering()) {
-      if (m_trackEndedOffline) {
+      if (m_trackEndedOffline && !playlistFetchPending()) {
         m_trackEndedOffline = false;
         onTrackEnded();
       }
       if (!m_radioSelected && m_origin != PlaybackOrigin::Radio)
         pollTransportState();
       tickDirectStation();
-      tickRadio();
+      if (!playlistFetchPending()) tickRadio();
     }
   }
   // 音量/静音变了 → RenderingControl LastChange（P3）。≥200ms 节流：拖滑块时只发最新值，
@@ -356,10 +357,15 @@ void ControlPanel::loop() {
 // 这里。原来每个分支各写一遍状态复位，漏一处就出现"该报 PLAYING 没报 / 不该报 STOPPED
 // 却报了"。再叠加一个 8s 过渡窗：play() 到真正起播要 0.5–2s，这期间 isRunning()==false
 // 是预期（不是播完），窗口内一律不报 STOPPED，否则控制点连跳/跳错歌。
-bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious) {
+bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious,
+                              size_t playlistIndex) {
   if (!m_src) return false;
   m_src->setLiveRecoveryManaged(origin == PlaybackOrigin::Radio);
   if (!m_src->play(url.c_str())) return false;
+  cancelPlaylistFetch();
+  m_playlistAdvancePending = false;
+  if (playlistIndex == NoPlaylistTrack) clearPlaylist();
+  else m_playlistIndex = playlistIndex;
   if (origin != PlaybackOrigin::Phone || m_origin != PlaybackOrigin::Phone || m_radioSelected)
     clearCastHandover();
   m_src->clearNetworkSuspension();
@@ -413,13 +419,171 @@ bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rem
   return true;
 }
 
+void ControlPanel::clearPlaylist() {
+  MusicPlaylist::Tracks().swap(m_playlist);
+  m_playlistUri = "";
+  m_playlistIndex = 0;
+  m_playlistAdvancePending = false;
+}
+
+bool ControlPanel::playPlaylist(MusicPlaylist::Tracks tracks, PlaybackOrigin origin, String playlistUri) {
+  if (playbackBlocked() || tracks.empty()) return false;
+  String previousNext = std::move(m_nextURI);
+  m_nextURI = "";
+  m_playlist.swap(tracks);
+  std::swap(m_playlistUri, playlistUri);
+  if (!startTrack(m_playlist.front().uri, origin, false, 0)) {
+    m_nextURI = std::move(previousNext);
+    m_playlist.swap(tracks);
+    std::swap(m_playlistUri, playlistUri);
+    return false;
+  }
+  m_previousURI = "";
+  return true;
+}
+
+bool ControlPanel::canStepPlaylist(int direction) const {
+  if (m_playlist.empty() || playlistFetchPending()) return false;
+  return direction < 0 ? m_playlistIndex > 0 : m_playlistIndex + 1 < m_playlist.size();
+}
+
+bool ControlPanel::stepPlaylist(int direction) {
+  if (!canStepPlaylist(direction)) return false;
+  size_t next = m_playlistIndex;
+  do {
+    next = direction < 0 ? next - 1 : next + 1;
+    if (startTrack(m_playlist[next].uri, m_origin, false, next)) return true;
+  } while (direction < 0 ? next > 0 : next + 1 < m_playlist.size());
+  return false;
+}
+
+bool ControlPanel::replayCurrentTrack() {
+  if (playlistFetchPending()) return true;
+  if (!m_playlist.empty() && m_origin != PlaybackOrigin::Radio)
+    return startTrack(m_playlist[m_playlistIndex].uri, m_origin, false, m_playlistIndex);
+  String uri = m_origin == PlaybackOrigin::Radio ? m_phoneURI : m_lastURI;
+  return !uri.isEmpty() && startTrack(uri, m_origin == PlaybackOrigin::Radio ? PlaybackOrigin::Phone : m_origin);
+}
+
+bool ControlPanel::beginPlaylistFetch(const String& uri, const IPAddress& controller) {
+  if (m_playlistFetchUri == uri && m_playlistFetchController == controller) return true;
+  String request(uri);
+  if (request.length() != uri.length()) return false;
+  cancelPlaylistFetch();
+  m_playlistFetchUri = std::move(request);
+  m_playlistFetchNextUri = "";
+  m_playlistFetchController = controller;
+  m_playlistFetchPaused = false;
+  ++m_playlistFetchGeneration;
+  if (!schedulePlaylistFetch()) {
+    cancelPlaylistFetch();
+    return false;
+  }
+  m_castRadioPending = false;
+  sendEventLastChange("TRANSITIONING");
+  return true;
+}
+
+bool ControlPanel::schedulePlaylistFetch() {
+  for (auto*& slot : m_playlistFetchJobs) {
+    if (slot) continue;
+    auto* job = new (std::nothrow) PlaylistFetch;
+    if (!job) return false;
+    job->uri = m_playlistFetchUri;
+    job->generation = m_playlistFetchGeneration;
+    if (job->uri.length() != m_playlistFetchUri.length() ||
+        xTaskCreate(playlistFetchTask, "music_list", 6144, job, 1, nullptr) != pdPASS) {
+      delete job;
+      return false;
+    }
+    slot = job;
+    return true;
+  }
+  // Two workers cap socket and stack use. If both are retiring, retain only the newest URI.
+  return true;
+}
+
+void ControlPanel::playlistFetchTask(void* arg) {
+  auto* job = static_cast<PlaylistFetch*>(arg);
+  LOGD("[TL] us=%u list=%u stage=playlist_worker_start\n", (unsigned)micros(), (unsigned)job->generation);
+  job->result = MusicPlaylist::fetch(job->uri, job->tracks, job->generation, job->cancelled);
+  LOGD("[TL] us=%u list=%u stage=playlist_worker_done result=%u obsolete=%u\n", (unsigned)micros(),
+       (unsigned)job->generation, (unsigned)job->result, (unsigned)job->cancelled.load());
+  job->done.store(true, std::memory_order_release);
+  vTaskDelete(nullptr);
+}
+
+void ControlPanel::cancelPlaylistFetch() {
+  if (!playlistFetchPending()) return;
+  for (auto* job : m_playlistFetchJobs) {
+    if (job && job->generation == m_playlistFetchGeneration) job->cancelled.store(true, std::memory_order_relaxed);
+  }
+  ++m_playlistFetchGeneration;
+  m_playlistFetchUri = "";
+  m_playlistFetchNextUri = "";
+  m_playlistFetchPaused = false;
+}
+
+void ControlPanel::pollPlaylistFetch() {
+  PlaylistFetch** current = nullptr;
+  for (auto*& job : m_playlistFetchJobs) {
+    if (!job) continue;
+    if (job->generation == m_playlistFetchGeneration) {
+      current = &job;
+    } else if (job->done.load(std::memory_order_acquire)) {
+      delete job;
+      job = nullptr;
+    }
+  }
+  if (!playlistFetchPending() || playbackBlocked()) return;
+  if (current && !(*current)->done.load(std::memory_order_acquire)) return;
+  if (!current && schedulePlaylistFetch()) return;
+
+  PlaylistFetch* job = current ? *current : nullptr;
+  if (current) *current = nullptr;
+  const String uri = std::move(m_playlistFetchUri);
+  String nextUri = std::move(m_playlistFetchNextUri);
+  m_playlistFetchUri = "";
+  m_playlistFetchNextUri = "";
+  const IPAddress controller = m_playlistFetchController;
+  const bool paused = m_playlistFetchPaused;
+  m_playlistFetchPaused = false;
+  if (job && job->result == MusicPlaylist::Result::TooLarge) {
+    delete job;
+    LOGW("[AVT] Music playlist exceeds the size or track limit\n");
+    sendEventLastChange(avtState());
+    return;
+  }
+  String previousNext = std::move(m_nextURI);
+  m_nextURI = std::move(nextUri);
+  // Single-entry redirect playlists and other decoder-supported formats keep their existing path.
+  const bool accepted = job && job->result == MusicPlaylist::Result::Ok && job->tracks.size() > 1
+      ? playPlaylist(std::move(job->tracks), PlaybackOrigin::Phone, uri)
+      : startTrack(uri, PlaybackOrigin::Phone);
+  delete job;
+  if (!accepted) {
+    m_nextURI = std::move(previousNext);
+    sendEventLastChange(avtState());
+    return;
+  }
+  LOGD("[TL] us=%u gen=%u list=%u stage=playlist_committed tracks=%u\n", (unsigned)micros(),
+       (unsigned)(m_src ? m_src->generation() : 0), (unsigned)m_playlistFetchGeneration,
+       (unsigned)m_playlist.size());
+  recordCastController(controller);
+  if (paused) pausePlayback();
+}
+
 bool ControlPanel::canQueueNextTrack() const {
-  return !m_radioSelected && m_pendingNext.isEmpty() &&
+  return m_playlist.empty() && !playlistFetchPending() && !m_radioSelected && m_pendingNext.isEmpty() &&
          (m_nextURI.startsWith("http://") || m_nextURI.startsWith("https://"));
 }
 
 void ControlPanel::setNextTrackUri(const String& url) {
-  if (m_radioSelected) return;
+  if (playlistFetchPending()) {
+    m_playlistFetchNextUri = url;
+    return;
+  }
+  if (m_radioSelected || !m_playlist.empty()) return;
   m_nextURI = url;
   // Some control points supply NextURI after receiving the end-of-track event.
   if (m_origin == PlaybackOrigin::Phone && canQueueNextTrack() && m_src && !m_src->isRunning()) {
@@ -428,10 +592,19 @@ void ControlPanel::setNextTrackUri(const String& url) {
 }
 
 bool ControlPanel::queueNextTrack(bool manual) {
+  if (playlistFetchPending()) return false;
+  if (!m_playlist.empty()) {
+    if (manual) return stepPlaylist(1);
+    if (!canStepPlaylist(1)) return false;
+    m_playlistAdvancePending = true;
+    return true;
+  }
   if (canQueueNextTrack()) {
     m_castRadioPending = false;
     m_pendingNext = std::move(m_nextURI);
     m_nextURI = "";
+    LOGD("[TL] us=%u gen=%u stage=next_queued manual=%u\n", (unsigned)micros(),
+         (unsigned)(m_src ? m_src->generation() : 0), (unsigned)manual);
   } else if (!manual || !m_paused || m_radioSelected || m_pendingNext.isEmpty()) {
     return false;
   }
@@ -440,17 +613,25 @@ bool ControlPanel::queueNextTrack(bool manual) {
 }
 
 bool ControlPanel::startQueuedNextTrack() {
+#if LOG_LEVEL >= 2
+  const auto previousGeneration = m_src ? m_src->generation() : 0;
+#endif
   String next = std::move(m_pendingNext);
   m_pendingNext = "";
   if (!startTrack(next, PlaybackOrigin::Phone)) {
     LOGW("[AVT] 预载的下一首无法开始播放\n");
     return false;
   }
-  LOGD("[AVT] 开始播放预载的下一首\n");
+#if LOG_LEVEL >= 2
+  LOGD("[TL] us=%u gen=%u stage=next_committed prev_gen=%u\n", (unsigned)micros(),
+       (unsigned)(m_src ? m_src->generation() : 0), (unsigned)previousGeneration);
+#endif
   return true;
 }
 
 bool ControlPanel::playPreviousTrack() {
+  if (playlistFetchPending()) return false;
+  if (!m_playlist.empty()) return stepPlaylist(-1);
   if (m_previousURI.isEmpty()) return false;
   String next = std::move(m_nextURI);
   m_nextURI = "";
@@ -463,10 +644,15 @@ bool ControlPanel::playPreviousTrack() {
 }
 
 bool ControlPanel::panelToggle() {
-  if (!m_src || (!m_paused && m_pendingNext.length())) return false;
+  if (!m_src || (!m_paused && (m_pendingNext.length() || m_playlistAdvancePending))) return false;
   if (playbackBlocked()) {
     if (!canPauseWhileOffline() || m_paused) return false;
     pausePlayback();
+    return true;
+  }
+  if (playlistFetchPending()) {
+    if (m_playlistFetchPaused) resumePlayback();
+    else pausePlayback();
     return true;
   }
   if (panelRadioMode()) {
@@ -478,8 +664,7 @@ bool ControlPanel::panelToggle() {
   }
   if (m_origin == PlaybackOrigin::Radio) {
     if (m_phoneURI.isEmpty()) return false;
-    String replay = m_phoneURI;
-    startTrack(replay, PlaybackOrigin::Phone);
+    replayCurrentTrack();
     return true;
   }
   if (m_lastURI.isEmpty()) return false;
@@ -492,8 +677,7 @@ bool ControlPanel::panelToggle() {
   } else if (!m_userStopped && (m_src->isRunning() || starting || seeking || panelPlaybackRecovering())) {
     pausePlayback();
   } else {
-    String replay = m_lastURI;
-    startTrack(replay, m_origin);
+    replayCurrentTrack();
   }
   return true;
 }
@@ -517,13 +701,13 @@ int ControlPanel::panelVolumePct() const {
 }
 
 bool ControlPanel::panelNext() {
-  if (playbackBlocked() || !m_src || m_pendingNext.length()) return false;
+  if (playbackBlocked() || !m_src || m_pendingNext.length() || m_playlistAdvancePending || playlistFetchPending()) return false;
   if (panelRadioMode() && panelRadioAvailable()) return stepRadioStation(1);
   return queueNextTrack(true);
 }
 
 bool ControlPanel::panelPrevious() {
-  if (playbackBlocked() || !m_src) return false;
+  if (playbackBlocked() || !m_src || playlistFetchPending()) return false;
   if (panelRadioMode() && panelRadioAvailable()) return stepRadioStation(-1);
   return playPreviousTrack();
 }
@@ -532,6 +716,7 @@ const char* ControlPanel::panelStateLabel() const {
   if (m_role == DeviceRole::Slave) {
     return m_receiver.isPlaying && m_receiver.isPlaying() ? "PLAYING" : "READY";
   }
+  if (playlistFetchPending()) return m_playlistFetchPaused ? "PAUSED" : "BUFFERING";
   if (m_paused) return "PAUSED";
   if (!m_userStopped && sourceOutputActive()) return "PLAYING";
   if (panelPlaybackRecovering()) return "BUFFERING";
@@ -547,7 +732,8 @@ const char* ControlPanel::panelStateLabel() const {
 
 bool ControlPanel::idleForUpdate() const {
   if (m_receiver.isPlaying) return !m_receiver.isPlaying();
-  if (panelPlaybackRecovering() || m_paused || m_pendingNext.length() || m_radioStartPending || m_radioOpening ||
+  if (panelPlaybackRecovering() || playlistFetchPending() || m_playlistAdvancePending ||
+      m_paused || m_pendingNext.length() || m_radioStartPending || m_radioOpening ||
       m_radioRetryPending || m_castRadioPending)
     return false;
   const uint32_t now = millis();
@@ -581,12 +767,13 @@ void ControlPanel::setPlaybackAccess(PlaybackAccess access) {
     if (wasAvailable && !m_userStopped && !m_lastURI.isEmpty() && !m_src->completed() &&
         (m_paused || active || interrupted)) {
       m_src->suspendNetwork();
+      m_radioDrainSince = 0;
       m_playbackRecovery = PlaybackRecovery::Waiting;
     }
     return;
   }
 
-  if (m_src && (m_paused || m_lastURI.length() || m_pendingNext.length() ||
+  if (m_src && (playlistFetchPending() || m_paused || m_lastURI.length() || m_pendingNext.length() ||
       m_radioStartPending || m_radioRetryPending)) {
     const bool restartRadio = m_radioStartPending || m_radioRetryPending ||
         (m_origin == PlaybackOrigin::Radio && !m_userStopped && !m_paused);
@@ -611,10 +798,15 @@ void ControlPanel::pollPlaybackRecovery() {
   if (!panelPlaybackRecovering()) return;
   const bool radio = m_origin == PlaybackOrigin::Radio;
   if (m_playbackRecovery == PlaybackRecovery::Waiting) {
-    if (m_paused || m_src->outputBacklogBytes()) return;
-    if (m_player) {
-      const auto stats = m_player->stats();
-      if (stats.ringBytes || stats.pendingBytes) return;
+    if (m_paused) return;
+    if (radio) {
+      if (radioOutputDraining(millis(), true)) return;
+    } else {
+      if (m_src->outputBacklogBytes()) return;
+      if (m_player) {
+        const auto stats = m_player->stats();
+        if (stats.ringBytes || stats.pendingBytes) return;
+      }
     }
     if (m_src->completed()) {
       m_src->clearNetworkSuspension();
@@ -652,6 +844,7 @@ void ControlPanel::pollPlaybackRecovery() {
 // ============ 媒体控制共用入口（P6：DLNA 与 API 走同一套，状态不分叉）============
 void ControlPanel::resumePlayback() {
   if (!m_src) return;
+  if (playlistFetchPending()) m_playlistFetchPaused = false;
   m_src->resume();              // 主机解码解冻（保留位置）
   m_paused = false;
   m_pauseNotified = false;
@@ -660,6 +853,10 @@ void ControlPanel::resumePlayback() {
 
 void ControlPanel::pausePlayback() {
   if (!m_src) return;
+  if (playlistFetchPending()) {
+    m_playlistFetchPaused = true;
+    if (m_radioSelected || m_userStopped || m_lastURI.isEmpty()) return;
+  }
   if (m_radioSelected) {
     stopPlayback();
     return;
@@ -673,6 +870,8 @@ void ControlPanel::pausePlayback() {
 }
 
 void ControlPanel::stopPlayback() {
+  cancelPlaylistFetch();
+  m_playlistAdvancePending = false;
   m_playbackRecovery = PlaybackRecovery::None;
   m_trackEndedOffline = false;
   m_castRadioPending = false;
@@ -768,8 +967,12 @@ void ControlPanel::sendRcLastChange() {
 // 去抖：Seek(Range 续传) 与切歌时 audioI2S 内部会短暂 stop 再重启，isRunning
 // 会闪一下 false；用 ≥250ms 持续 false 才报 STOPPED，并叠加 seek 抑制窗。
 void ControlPanel::pollTransportState() {
-  if (!m_src) return;
-  // ---- 播完待推进下一首（AVT:2 连播）----
+  if (!m_src || playlistFetchPending()) return;
+  if (!m_paused && m_playlistAdvancePending) {
+    m_playlistAdvancePending = false;
+    if (stepPlaylist(1)) return;
+  }
+  // ---- 待推进下一首 ----
   // 自动推进等待恢复。暂停中明确按下 Next 则直接切曲。
   if (!m_paused && m_pendingNext.length()) startQueuedNextTrack();
   const uint32_t now = millis();
@@ -826,7 +1029,8 @@ void ControlPanel::pollTransportState() {
                      (!m_transitionUntil || int32_t(now - m_transitionUntil) >= 0)))
       && (!m_stopRetryUntil || int32_t(now - m_stopRetryUntil) >= 0)) {
     // 若自然播完事件没有被消费，仍能在输出耗尽后推进已预载的下一首。
-    if (!m_userStopped && m_src->completed() && queueNextTrack()) {
+    if (!m_userStopped && !m_playlist.empty() && (failed || m_src->completed()) && stepPlaylist(1)) return;
+    if (!m_userStopped && m_playlist.empty() && m_src->completed() && queueNextTrack()) {
       m_lastRunning = run;               // 下面 return，保持边沿状态自洽
       LOGD("[AVT] 停止边沿 → 有预载下一首，改为推进（不报 STOPPED）\n");
       return;
@@ -845,17 +1049,16 @@ void ControlPanel::pollTransportState() {
 // ============ 曲目播完（由应用主循环转发 EOF）============
 // 无下一首可推进时立即发 STOPPED，控制点可据此推歌。发送失败留给 poll 重试。
 void ControlPanel::onTrackEnded() {
-  if (!m_src || m_paused || m_userStopped || m_radioSelected || m_pendingNext.length() ||
+  if (!m_src || m_paused || m_userStopped || m_radioSelected || m_pendingNext.length() || m_playlistAdvancePending ||
       m_radioStartPending || m_origin == PlaybackOrigin::Radio ||
       !m_src->completed() || !m_src->hasDecodedAudio()) return;
-  if (m_playbackAccess == PlaybackAccess::Offline || panelPlaybackRecovering()) {
+  if (m_playbackAccess == PlaybackAccess::Offline || panelPlaybackRecovering() || playlistFetchPending()) {
     m_trackEndedOffline = true;
     return;
   }
   if (playbackBlocked()) return;
   if (queueNextTrack()) {
-    // 有预载的下一首：renderer 自行推进（AVT:2 连播 = 商业音箱无缝连播机制，
-    // 网易云/各类控制点都依赖它；renderer 不支持时控制点就只播单曲）。
+    // Advance to the URI already supplied by the control point or playlist.
     LOGD("[AVT] 播完 → 有预载下一首，交 poll 推进\n");
     return;
   }
@@ -953,10 +1156,25 @@ bool ControlPanel::sendEventSub(int idx, const String& body) {
                "CONNECTION: close\r\n\r\n" + body;
   NotifyJob* job = new (std::nothrow) NotifyJob{host, req, port, idx, m_subGeneration[idx], s.seq == 0};
   if (!job) return false;
+#if LOG_LEVEL >= 2
+  const auto playbackGeneration = m_src ? m_src->generation() : 0;
+  const auto playlistId = playlistFetchPending() ? m_playlistFetchGeneration : 0;
+  const auto sequence = s.seq;
+  job->playbackGeneration = playbackGeneration;
+  job->playlistId = playlistId;
+  job->sequence = sequence;
+  const uint32_t queuedUs = micros();
+#endif
   if (xQueueSend(m_notifyQueue, &job, 0) != pdTRUE) {
     delete job;
     return false;  // 队列满不阻塞；保留调用方重试语义。
   }
+#if LOG_LEVEL >= 2
+  if (idx % GenaServiceCount == 0) {
+    LOGD("[TL] us=%u gen=%u list=%u stage=gena_queued slot=%d seq=%u\n", (unsigned)queuedUs,
+         (unsigned)playbackGeneration, (unsigned)playlistId, idx, (unsigned)sequence);
+  }
+#endif
   ++s.queued;
   s.seq = (s.seq == UINT32_MAX) ? 1 : s.seq + 1; // SEQ=0 只用于订阅初始包。
   return true;   // 表示已排队；真正失败由结果队列回到主循环处理。
@@ -979,6 +1197,10 @@ void ControlPanel::notifyTask(void* arg) {
     // One attempt per job. Retry snapshots are paced per subscriber in the main loop.
     WiFiClient c;
     bool sent = false;
+#if LOG_LEVEL >= 2
+    bool written = false;
+    int replyCode = 0;
+#endif
     if (WiFi.status() == WL_CONNECTED && c.connect(job->host.c_str(), job->port, 250)) {
       size_t wrote = 0;
       const uint32_t writeStart = millis();
@@ -991,6 +1213,13 @@ void ControlPanel::notifyTask(void* arg) {
         else vTaskDelay(pdMS_TO_TICKS(1));
       }
       if (wrote == job->request.length()) {
+#if LOG_LEVEL >= 2
+        written = true;
+        if (idx % GenaServiceCount == 0) {
+          LOGD("[TL] us=%u gen=%u list=%u stage=gena_sent slot=%d seq=%u\n", (unsigned)micros(),
+               (unsigned)job->playbackGeneration, (unsigned)job->playlistId, idx, (unsigned)job->sequence);
+        }
+#endif
         String status;
         const uint32_t replyStart = millis();
         while (millis() - replyStart < 150 && status.length() < 96 &&
@@ -1004,10 +1233,20 @@ void ControlPanel::notifyTask(void* arg) {
         }
         int sp = status.indexOf(' ');
         int code = sp >= 0 ? status.substring(sp + 1).toInt() : 0;
+#if LOG_LEVEL >= 2
+        replyCode = code;
+#endif
         sent = code >= 200 && code < 300;
       }
     }
     c.stop();
+#if LOG_LEVEL >= 2
+    if (idx % GenaServiceCount == 0) {
+      LOGD("[TL] us=%u gen=%u list=%u stage=gena_result slot=%d seq=%u written=%u http=%d\n",
+           (unsigned)micros(), (unsigned)job->playbackGeneration, (unsigned)job->playlistId, idx,
+           (unsigned)job->sequence, (unsigned)written, replyCode);
+    }
+#endif
     if (job->generation == self->m_subGeneration[idx]) {
       // Do not send later SEQs from the failed generation while recovery is queued.
       generationFailed[idx] = !sent;
@@ -1047,40 +1286,65 @@ void ControlPanel::collectNotifyResults() {
 // （Android 的 cling 系）读不到状态 → 收不到 STOPPED → 放完不自动跳下一首。
 String ControlPanel::avtLastChangeBody(const char* state) {
   const String& uri = avtCurrentUri();
-  const String trackCount(uri.isEmpty() ? 0 : 1);
-  const String duration = upnpTime(m_src && m_origin != PlaybackOrigin::Radio && !uri.isEmpty()
+  const String duration = upnpTime(m_src && !playlistFetchPending() && m_origin != PlaybackOrigin::Radio && !uri.isEmpty()
                                    ? m_src->durationSec() : 0);
+  const String mediaDuration = avtTrackCount() > 1 ? upnpTime(0) : duration;
   return genaLastChangeBody("<Event xmlns=\"urn:schemas-upnp-org:metadata-1-0/AVT/\">"
               "<InstanceID val=\"0\">"
               "<TransportState val=\"" + String(state) + "\"/>"
               "<TransportStatus val=\"" + avtTransportStatus() + "\"/>"
               "<TransportPlaySpeed val=\"1\"/>"
-              "<AVTransportURI val=\"" + xmlEscape(uri) + "\"/>"
+              "<AVTransportURI val=\"" + xmlEscape(avtMediaUri()) + "\"/>"
               "<CurrentTrackURI val=\"" + xmlEscape(uri) + "\"/>"
-              "<NumberOfTracks val=\"" + trackCount + "\"/>"
-              "<CurrentTrack val=\"" + trackCount + "\"/>"
+              "<NumberOfTracks val=\"" + String(avtTrackCount()) + "\"/>"
+              "<CurrentTrack val=\"" + String(avtTrackNumber()) + "\"/>"
               "<CurrentTrackDuration val=\"" + duration + "\"/>"
-              "<CurrentMediaDuration val=\"" + duration + "\"/>"
-              "<NextAVTransportURI val=\"" + xmlEscape(m_nextURI) + "\"/>"
+              "<CurrentMediaDuration val=\"" + mediaDuration + "\"/>"
+              "<NextAVTransportURI val=\"" + xmlEscape(avtNextUri()) + "\"/>"
               "<CurrentTransportActions val=\"" + avtActions() + "\"/>"
               "</InstanceID></Event>");
 }
 
 bool ControlPanel::sendEventLastChange(const char* state) {
+  LOGD("[TL] us=%u gen=%u list=%u stage=avt_state state=%s\n", (unsigned)micros(),
+       (unsigned)(m_src ? m_src->generation() : 0),
+       (unsigned)(playlistFetchPending() ? m_playlistFetchGeneration : 0), state);
   const bool ok = hasGenaSubscriber(0) && sendEventService(0, avtLastChangeBody(state));
-  if (ok) LOGD("[GENA] LastChange(AVT): %s\n", state);
   return ok;
 }
 
 const String& ControlPanel::avtCurrentUri() const {
   static const String empty;
+  if (playlistFetchPending()) return m_playlistFetchUri;
   if (m_radioSelected) return empty;
   return m_origin == PlaybackOrigin::Radio ? m_phoneURI : m_lastURI;
 }
 
+const String& ControlPanel::avtMediaUri() const {
+  return !m_radioSelected && !playlistFetchPending() && !m_playlistUri.isEmpty()
+      ? m_playlistUri : avtCurrentUri();
+}
+
+const String& ControlPanel::avtNextUri() const {
+  static const String empty;
+  if (playlistFetchPending() || m_radioSelected) return empty;
+  if (m_playlist.empty()) return m_nextURI;
+  return canStepPlaylist(1) ? m_playlist[m_playlistIndex + 1].uri : empty;
+}
+
+size_t ControlPanel::avtTrackCount() const {
+  if (avtCurrentUri().isEmpty()) return 0;
+  return playlistFetchPending() || m_playlist.empty() ? 1 : m_playlist.size();
+}
+
+size_t ControlPanel::avtTrackNumber() const {
+  if (avtCurrentUri().isEmpty()) return 0;
+  return playlistFetchPending() || m_playlist.empty() ? 1 : m_playlistIndex + 1;
+}
+
 bool ControlPanel::sourceOutputActive() const {
   return m_src && m_src->isRunning() && !m_src->connectionPending() &&
-         m_src->lastDecodedPcmMs() && (!m_player || m_player->isPlaying());
+         m_src->lastDecodedPcmMs() && (!m_player || (m_player->isPlaying() && m_src->lastOutputPcmMs()));
 }
 
 const char* ControlPanel::avtActions() const {
@@ -1090,16 +1354,17 @@ const char* ControlPanel::avtActions() const {
 
 const char* ControlPanel::avtState() const {
   if (avtCurrentUri().isEmpty()) return "NO_MEDIA_PRESENT";
+  if (playlistFetchPending()) return m_playlistFetchPaused ? "PAUSED_PLAYBACK" : "TRANSITIONING";
   if (m_origin == PlaybackOrigin::Radio || m_userStopped) return "STOPPED";
   const char* state = panelStateLabel();
   if (!strcmp(state, "PAUSED")) return "PAUSED_PLAYBACK";
   if (!strcmp(state, "PLAYING")) return "PLAYING";
-  if (!strcmp(state, "BUFFERING") || !m_pendingNext.isEmpty()) return "TRANSITIONING";
+  if (!strcmp(state, "BUFFERING") || !m_pendingNext.isEmpty() || m_playlistAdvancePending) return "TRANSITIONING";
   return "STOPPED";
 }
 
 const char* ControlPanel::avtTransportStatus() const {
-  if (m_radioSelected) return "OK";
+  if (m_radioSelected || playlistFetchPending()) return "OK";
   return panelPlaybackRecoveryFailed() ||
       (m_src && m_origin != PlaybackOrigin::Radio && !m_userStopped && m_src->connectionFailed())
       ? "ERROR_OCCURRED" : "OK";
@@ -1324,7 +1589,7 @@ static const char SCPD_AVT[] PROGMEM =
   "<argument><name>RecordMedium</name><direction>out</direction><relatedStateVariable>RecordStorageMedium</relatedStateVariable></argument>"
   "<argument><name>WriteStatus</name><direction>out</direction><relatedStateVariable>RecordMediumWriteStatus</relatedStateVariable></argument>"
   "</argumentList></action>"
-  // AVT:2 连播：控制点预载下一首 URI，播完由 renderer 自行无缝推进（商业音箱机制）
+  // Optional AVTransport:1 action for supplying the next URI.
   "<action><name>SetNextAVTransportURI</name>"
   "<argumentList><argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
   "<argument><name>NextURI</name><direction>in</direction><relatedStateVariable>NextAVTransportURI</relatedStateVariable></argument>"
@@ -1347,7 +1612,7 @@ static const char SCPD_AVT[] PROGMEM =
   "<argument><name>RelCount</name><direction>out</direction><relatedStateVariable>RelativeCounterPosition</relatedStateVariable></argument>"
   "<argument><name>AbsCount</name><direction>out</direction><relatedStateVariable>AbsoluteCounterPosition</relatedStateVariable></argument>"
   "</argumentList></action>"
-  // ---- 下面这 5 个动作是"控制点愿意把完整控制权交给你"的前提 ----
+  // 控制点通过这些动作查询设备能力并控制播放。
   // GetCurrentTransportActions 尤其关键：网易云靠它判断"这个设备能不能拖动进度条"，
   // 缺了以后进度条是灰的/拖了回弹 —— 也就是"跳转不可控"。
   "<action><name>GetCurrentTransportActions</name>"
@@ -1361,6 +1626,12 @@ static const char SCPD_AVT[] PROGMEM =
   "<argument><name>PlayMedia</name><direction>out</direction><relatedStateVariable>PossiblePlaybackStorageMedia</relatedStateVariable></argument>"
   "<argument><name>RecMedia</name><direction>out</direction><relatedStateVariable>PossibleRecordStorageMedia</relatedStateVariable></argument>"
   "<argument><name>RecQualityModes</name><direction>out</direction><relatedStateVariable>PossibleRecordQualityModes</relatedStateVariable></argument>"
+  "</argumentList></action>"
+  "<action><name>GetTransportSettings</name>"
+  "<argumentList>"
+  "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
+  "<argument><name>PlayMode</name><direction>out</direction><relatedStateVariable>CurrentPlayMode</relatedStateVariable></argument>"
+  "<argument><name>RecQualityMode</name><direction>out</direction><relatedStateVariable>CurrentRecordQualityMode</relatedStateVariable></argument>"
   "</argumentList></action>"
   "<action><name>SetPlayMode</name>"
   "<argumentList>"
@@ -1408,6 +1679,8 @@ static const char SCPD_AVT[] PROGMEM =
   "<stateVariable sendEvents=\"no\"><name>CurrentTransportActions</name><dataType>string</dataType></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>CurrentPlayMode</name><dataType>string</dataType>"
   "<allowedValueList><allowedValue>NORMAL</allowedValue></allowedValueList></stateVariable>"
+  "<stateVariable sendEvents=\"no\"><name>CurrentRecordQualityMode</name><dataType>string</dataType>"
+  "<allowedValueList><allowedValue>NOT_IMPLEMENTED</allowedValue></allowedValueList></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>PossiblePlaybackStorageMedia</name><dataType>string</dataType></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>PossibleRecordStorageMedia</name><dataType>string</dataType></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>PossibleRecordQualityModes</name><dataType>string</dataType></stateVariable>"
@@ -1464,32 +1737,32 @@ static const char SCPD_RC[] PROGMEM =
   "<action><name>GetVolume</name>"
   "<argumentList>"
   "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
-  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>Channel</relatedStateVariable></argument>"
+  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>"
   "<argument><name>CurrentVolume</name><direction>out</direction><relatedStateVariable>Volume</relatedStateVariable></argument>"
   "</argumentList></action>"
   "<action><name>SetVolume</name>"
   "<argumentList>"
   "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
-  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>Channel</relatedStateVariable></argument>"
+  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>"
   "<argument><name>DesiredVolume</name><direction>in</direction><relatedStateVariable>Volume</relatedStateVariable></argument>"
   "</argumentList></action>"
   // P3：静音。缺了 SetMute，控制点会落到未知动作分支 → 判定设备出错
   "<action><name>GetMute</name>"
   "<argumentList>"
   "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
-  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>Channel</relatedStateVariable></argument>"
+  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>"
   "<argument><name>CurrentMute</name><direction>out</direction><relatedStateVariable>Mute</relatedStateVariable></argument>"
   "</argumentList></action>"
   "<action><name>SetMute</name>"
   "<argumentList>"
   "<argument><name>InstanceID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_InstanceID</relatedStateVariable></argument>"
-  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>Channel</relatedStateVariable></argument>"
+  "<argument><name>Channel</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Channel</relatedStateVariable></argument>"
   "<argument><name>DesiredMute</name><direction>in</direction><relatedStateVariable>Mute</relatedStateVariable></argument>"
   "</argumentList></action>"
   "</actionList>"
   "<serviceStateTable>"
   "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_InstanceID</name><dataType>ui4</dataType></stateVariable>"
-  "<stateVariable sendEvents=\"no\"><name>Channel</name><dataType>string</dataType><allowedValueList><allowedValue>Master</allowedValue></allowedValueList></stateVariable>"
+  "<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Channel</name><dataType>string</dataType><allowedValueList><allowedValue>Master</allowedValue></allowedValueList></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>Volume</name><dataType>ui2</dataType><allowedValueRange><minimum>0</minimum><maximum>100</maximum></allowedValueRange></stateVariable>"
   "<stateVariable sendEvents=\"no\"><name>Mute</name><dataType>boolean</dataType></stateVariable>"
   "<stateVariable sendEvents=\"yes\"><name>LastChange</name><dataType>string</dataType></stateVariable>"
@@ -1503,10 +1776,14 @@ static String upnpTime(uint32_t sec) {
   return String(t);
 }
 
-// XML 转义（回显控制点给的 URL 时用——查询串常含 &）
+// 转义设备名、SOAP 文本和 GENA 属性中的 XML 保留字符。
 static String xmlEscape(const String& s) {
   String o = s;
   o.replace("&", "&amp;");
+  o.replace("<", "&lt;");
+  o.replace(">", "&gt;");
+  o.replace("\"", "&quot;");
+  o.replace("'", "&apos;");
   return o;
 }
 
@@ -1630,31 +1907,73 @@ bool ControlPanel::isRetiredCastController(const IPAddress& address) const {
 }
 
 void ControlPanel::handleAVTransport() {
+#if LOG_LEVEL >= 2
+  const uint32_t rxUs = micros();
+#endif
   const String b = m_server.arg("plain");
   const bool showingRadio = m_radioSelected || m_origin == PlaybackOrigin::Radio;
+  const bool loadingPlaylist = playlistFetchPending();
   SoapRequest::Element action;
   const String act = soapAction(m_server, b, &action);
+#if LOG_LEVEL >= 2
+  const auto previousGeneration = m_src ? m_src->generation() : 0;
+  const auto previousPlaylist = loadingPlaylist ? m_playlistFetchGeneration : 0;
+  const bool traceCommand = act == "SetAVTransportURI" || act == "SetNextAVTransportURI" || act == "Play" ||
+                            act == "Pause" || act == "Stop" || act == "Next" || act == "Previous" || act == "Seek";
+  const int query = act == "GetTransportInfo" ? 0 : act == "GetPositionInfo" ? 1 : act == "GetMediaInfo" ? 2 : -1;
+  const char* replyState = "-";
+  uint32_t replyPosition = 0;
+  uint32_t replyDuration = 0;
+  const auto traceReply = [&](uint32_t sendUs, int fault) {
+    if (!traceCommand && query < 0) return;
+    const uint32_t doneUs = micros();
+    const auto generation = m_src ? m_src->generation() : 0;
+    const auto playlist = playlistFetchPending() ? m_playlistFetchGeneration : 0;
+    if (query >= 0) {
+      auto& sample = m_avQuerySamples[query];
+      if (sample.state && sample.generation == generation && sample.playlistId == playlist &&
+          !strcmp(sample.state, replyState) && doneUs - sample.atUs < 1000000) return;
+      sample = {doneUs, generation, playlist, replyState};
+    }
+    LOGD("[TL] us=%u gen=%u list=%u stage=soap_reply op=%s rx_us=%u send_us=%u prev_gen=%u prev_list=%u "
+         "fault=%d state=%s pos=%u dur=%u\n", (unsigned)doneUs, (unsigned)generation, (unsigned)playlist,
+         act.c_str(), (unsigned)rxUs, (unsigned)sendUs, (unsigned)previousGeneration, (unsigned)previousPlaylist,
+         fault, replyState, (unsigned)replyPosition, (unsigned)replyDuration);
+  };
+#endif
+  const auto replyFault = [&](int code, const char* description) {
+#if LOG_LEVEL >= 2
+    const uint32_t sendUs = micros();
+#endif
+    sendSoapFault(m_server, code, description);
+#if LOG_LEVEL >= 2
+    traceReply(sendUs, code);
+#endif
+  };
   if (act.isEmpty()) {
-    sendSoapFault(m_server, 401, "Invalid Action");
+    replyFault(401, "Invalid Action");
     return;
   }
   if (playbackBlocked() && (act == "SetAVTransportURI" || act == "SetNextAVTransportURI" ||
       act == "Play" || (act == "Pause" && !canPauseWhileOffline()) ||
       act == "Seek" || act == "Next" || act == "Previous")) {
-    sendSoapFault(m_server, 701, "Transition not available");
+    replyFault(701, "Transition not available");
     return;
   }
-  // InstanceID 0 is shared. Protect the new cast from transport commands already in flight.
+  // InstanceID 0 is shared. A pending playlist belongs to the peer which supplied its URI.
+  // Other peers may query state or take over by supplying a nonempty URI.
   const IPAddress controller = m_server.client().remoteIP();
-  const bool retired = isRetiredCastController(controller);
-  if (retired && (act == "SetNextAVTransportURI" || act == "Play" || act == "Pause" ||
+  const bool retired = !(loadingPlaylist && controller == m_playlistFetchController) &&
+                       isRetiredCastController(controller);
+  const bool foreignPlaylist = loadingPlaylist && controller != m_playlistFetchController;
+  if ((retired || foreignPlaylist) && (act == "SetNextAVTransportURI" || act == "Play" || act == "Pause" ||
                   act == "Stop" || act == "Seek" || act == "Next" || act == "Previous")) {
-    sendSoapFault(m_server, 701, "Transition not available");
+    replyFault(701, "Transition not available");
     return;
   }
   String body = "";
 
-  if (m_radioSelected && (act == "SetNextAVTransportURI" || act == "Play" || act == "Pause" ||
+  if (!loadingPlaylist && m_radioSelected && (act == "SetNextAVTransportURI" || act == "Play" || act == "Pause" ||
                           act == "Stop" || act == "Next" || act == "Previous")) {
     // Transport-only requests can arrive late from the previous phone session.
     LOGD("[AVT] %s ignored while radio owns playback\n", act.c_str());
@@ -1662,42 +1981,47 @@ void ControlPanel::handleAVTransport() {
     const bool next = act == "SetNextAVTransportURI";
     String url;
     if (!SoapRequest::argument(b, action, next ? "NextURI" : "CurrentURI", url)) {
-      sendSoapFault(m_server, 402, "Invalid Args");
+      replyFault(402, "Invalid Args");
       return;
     }
     url.trim();
     if (!url.isEmpty() && (!normalizeMediaUri(url) || (m_src && !m_src->canPlay(url.c_str())))) {
-      sendSoapFault(m_server, 402, "Invalid Args");
+      replyFault(402, "Invalid Args");
       return;
     }
     if (next) {
-      if (url.isEmpty()) m_pendingNext = "";
+      if (url.isEmpty() && !loadingPlaylist) m_pendingNext = "";
       setNextTrackUri(url);
     } else if (url.isEmpty()) {
-      if (retired) {
-        sendSoapFault(m_server, 701, "Transition not available");
+      if (retired || foreignPlaylist) {
+        replyFault(701, "Transition not available");
         return;
       }
-      // 清空手机曲目是显式停止，不能当作曲尾或打断面板选中的电台。
-      clearCastHandover();
-      m_phoneURI = "";
-      m_nextURI = "";
-      m_pendingNext = "";
-      if (!showingRadio) {
-        stopPlayback();
-        m_lastURI = "";
-        m_previousURI = "";
-        m_currentWasPlayed = m_lastRunning = m_durationPending = false;
-        m_seekSuppressUntil = m_falseSince = m_stopRetryUntil = 0;
-        m_stopSent = true;
+      // An empty URI is a clear for the active cast or pending owner. While the
+      // panel owns playback, keep the cached phone track available for the panel.
+      if (!m_radioSelected || loadingPlaylist) {
+        cancelPlaylistFetch();
+        clearPlaylist();
+        clearCastHandover();
+        m_phoneURI = "";
+        m_nextURI = "";
+        m_pendingNext = "";
+        if (!showingRadio) {
+          stopPlayback();
+          m_lastURI = "";
+          m_previousURI = "";
+          m_currentWasPlayed = m_lastRunning = m_durationPending = false;
+          m_seekSuppressUntil = m_falseSince = m_stopRetryUntil = 0;
+          m_stopSent = true;
+        }
+        sendEventLastChange(avtState());
       }
-      if (!m_radioSelected) sendEventLastChange("NO_MEDIA_PRESENT");
-    } else {
+    } else if (!(m_src && MusicPlaylist::isM3uUri(url) && beginPlaylistFetch(url, controller))) {
       String previousNext = std::move(m_nextURI);
       m_nextURI = "";
       if (!startTrack(url, PlaybackOrigin::Phone)) {
         m_nextURI = std::move(previousNext);
-        sendSoapFault(m_server, 501, "Action Failed");
+        replyFault(501, "Action Failed");
         return;
       }
       recordCastController(controller);
@@ -1705,45 +2029,52 @@ void ControlPanel::handleAVTransport() {
   } else if (act == "GetTransportInfo") {
     // 暂停态优先：pauseResume() 让 audioI2S isRunning=false，必须区分"暂停"与"停止"。
     // 切歌过渡窗内未起播要报 TRANSITIONING：报 STOPPED 会让控制点误判"播完"去推下一首。
-    String state = avtState();
-    body = "<CurrentTransportState>" + state + "</CurrentTransportState>"
+    const char* state = avtState();
+#if LOG_LEVEL >= 2
+    replyState = state;
+#endif
+    body = String("<CurrentTransportState>") + state + "</CurrentTransportState>"
            "<CurrentTransportStatus>" + avtTransportStatus() + "</CurrentTransportStatus>"
            "<CurrentSpeed>1</CurrentSpeed>";
   } else if (act == "GetMediaInfo") {
     const bool hasTrack = !avtCurrentUri().isEmpty();
-    const uint32_t dur = m_src && hasTrack && !showingRadio ? m_src->durationSec() : 0;
-    body = "<NrTracks>" + String(hasTrack ? 1 : 0) + "</NrTracks><MediaDuration>" + upnpTime(dur) + "</MediaDuration>"
-           "<CurrentURI>" + xmlEscape(avtCurrentUri()) + "</CurrentURI>"
+    const size_t trackCount = avtTrackCount();
+    const uint32_t dur = m_src && trackCount == 1 && !showingRadio && !loadingPlaylist ? m_src->durationSec() : 0;
+#if LOG_LEVEL >= 2
+    replyDuration = dur;
+#endif
+    body = "<NrTracks>" + String(trackCount) + "</NrTracks><MediaDuration>" + upnpTime(dur) + "</MediaDuration>"
+           "<CurrentURI>" + xmlEscape(avtMediaUri()) + "</CurrentURI>"
            "<CurrentURIMetaData></CurrentURIMetaData>"
-           "<NextURI>" + xmlEscape(m_nextURI) + "</NextURI>"
+           "<NextURI>" + xmlEscape(avtNextUri()) + "</NextURI>"
            "<NextURIMetaData></NextURIMetaData>"
            "<PlayMedium>" + (hasTrack ? "NETWORK" : "NONE") + "</PlayMedium>"
            "<RecordMedium>NOT_IMPLEMENTED</RecordMedium>"
            "<WriteStatus>NOT_IMPLEMENTED</WriteStatus>";
   } else if (act == "GetTransportSettings") {
-    body = "<PlayMode>NORMAL</PlayMode><RecQualityMode>0</RecQualityMode>";
+    body = "<PlayMode>NORMAL</PlayMode><RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>";
   } else if (act == "Play") {
     LOGD("[AVT] Play\n");
-    if (showingRadio) {
-      if (!m_phoneURI.isEmpty()) {
-        String replay = m_phoneURI;
-        startTrack(replay, PlaybackOrigin::Phone);
-      }
+    if (loadingPlaylist) {
+      if (m_playlistFetchPaused) resumePlayback();
+    } else if (showingRadio) {
+      replayCurrentTrack();
     } else if (m_paused) {
       resumePlayback();                // 暂停 → 恢复（与 API 同一套）
-    } else if (m_src && m_pendingNext.isEmpty() && !panelPlaybackRecovering() &&
-               !m_src->isRunning() && m_lastURI.length()) {
+    } else if (m_src && m_pendingNext.isEmpty() && !m_playlistAdvancePending && !panelPlaybackRecovering() &&
+               !m_src->isRunning() && m_lastURI.length() &&
+               (m_playlist.empty() || m_userStopped || !m_transitionUntil ||
+                static_cast<int32_t>(millis() - m_transitionUntil) >= 0)) {
       // UPnP 规范：STOPPED 状态下 Play 应回到 CurrentURI 重播（有些控制点的
       // "继续播放"就是发 Play 而不是重新 SetAVTransportURI）
       LOGD("[AVT] Play（从 CurrentURI 重播）\n");
-      String replay = m_lastURI;    // startTrack 会重写 m_lastURI，先拷一份
-      startTrack(replay, m_origin);
+      replayCurrentTrack();
     }
     // 未暂停的 Play（新歌 SetAVTransportURI 后）：connecttohost 已自动开播，无需动作
   } else if (act == "Pause") {
     // P6：去掉 isRunning 条件——建连/攒水阶段也要能暂停（原来这时点暂停会被忽略，
     // 控制点以为已暂停、设备却在下一秒自己响）。只要设过曲目就把暂停标志立起来。
-    if (!showingRadio && !m_paused && m_lastURI.length()) {
+    if (loadingPlaylist || (!showingRadio && !m_paused && m_lastURI.length())) {
       pausePlayback();
       LOGD("[AVT] Pause → 暂停\n");
     } else {
@@ -1751,42 +2082,51 @@ void ControlPanel::handleAVTransport() {
     }
   } else if (act == "Stop") {
     LOGD("[AVT] Stop\n");
-    if (!showingRadio) stopPlayback();
+    if (showingRadio) {
+      cancelPlaylistFetch();
+      if (loadingPlaylist) sendEventLastChange(avtState());
+    } else {
+      stopPlayback();
+    }
   } else if (act == "GetPositionInfo") {
-    // 位置不靠事件推送，控制点每秒轮询 GetPositionInfo 的 RelTime 画进度条。
-    // 必须返回真实前进秒数，否则进度钉在 0。
+    // The control point chooses its GetPositionInfo polling interval.
     const bool hasTrack = !avtCurrentUri().isEmpty();
-    const uint32_t pos = m_src && hasTrack && !showingRadio ? m_src->positionSec() : 0;
-    const uint32_t dur = m_src && hasTrack && !showingRadio ? m_src->durationSec() : 0;
-    body = "<Track>" + String(hasTrack ? 1 : 0) + "</Track><TrackDuration>" + upnpTime(dur) + "</TrackDuration>"
+    const uint32_t pos = m_src && hasTrack && !showingRadio && !loadingPlaylist ? m_src->positionSec() : 0;
+    const uint32_t dur = m_src && hasTrack && !showingRadio && !loadingPlaylist ? m_src->durationSec() : 0;
+#if LOG_LEVEL >= 2
+    replyState = avtState();
+    replyPosition = pos;
+    replyDuration = dur;
+#endif
+    body = "<Track>" + String(avtTrackNumber()) + "</Track><TrackDuration>" + upnpTime(dur) + "</TrackDuration>"
            "<TrackMetaData></TrackMetaData><TrackURI>" + xmlEscape(avtCurrentUri()) + "</TrackURI>"
            "<RelTime>" + upnpTime(pos) + "</RelTime><AbsTime>" + upnpTime(pos) + "</AbsTime>"
            "<RelCount>0</RelCount><AbsCount>0</AbsCount>";
   } else if (act == "Seek") {
     // DLNA 拖进度条 → 真跳转（仅 mp3 webfile）。失败按 UPnP 规范回 Fault，不静默吞掉
-    if (!m_src || showingRadio || panelPlaybackRecovering()) {
-      sendSoapFault(m_server, 710, "Seek mode not supported"); return;
+    if (!m_src || showingRadio || loadingPlaylist || panelPlaybackRecovering()) {
+      replyFault(710, "Seek mode not supported"); return;
     }
     String unit;
     if (!SoapRequest::argument(b, action, "Unit", unit)) {
-      sendSoapFault(m_server, 402, "Invalid Args"); return;
+      replyFault(402, "Invalid Args"); return;
     }
     unit.trim();
     if (unit != "ABS_TIME" && unit != "REL_TIME") {
-      sendSoapFault(m_server, 710, "Seek mode not supported"); return;
+      replyFault(710, "Seek mode not supported"); return;
     }
     uint32_t dur = m_src->durationSec();
     if (dur == 0) {   // 直播流/时长未知：不支持 Seek
-      sendSoapFault(m_server, 710, "Seek mode not supported"); return;
+      replyFault(710, "Seek mode not supported"); return;
     }
     String position;
     if (!SoapRequest::argument(b, action, "Target", position)) {
-      sendSoapFault(m_server, 402, "Invalid Args"); return;
+      replyFault(402, "Invalid Args"); return;
     }
     position.trim();
     uint32_t target = 0;
     if (!parseHMS(position, target)) {
-      sendSoapFault(m_server, 711, "Illegal seek target"); return;
+      replyFault(711, "Illegal seek target"); return;
     }
     // REL_TIME 相对的是本曲开头，不是当前位置；加当前进度会让拖回 0:00 仍接着播。
     // 当前只播放单曲，ABS_TIME 与 REL_TIME 都直接使用解析出的目标秒数。
@@ -1796,7 +2136,7 @@ void ControlPanel::handleAVTransport() {
     // 变成"跳转后再从头播"的观感；而且这一步让"暂停中拖进度条"直接失控。
     bool wasPaused = m_paused;
     if (!m_src->seek(target)) {
-      sendSoapFault(m_server, 710, "Seek mode not supported"); return;   // 如非 mp3/库判定不可续传
+      replyFault(710, "Seek mode not supported"); return;   // 如非 mp3/库判定不可续传
     }
     m_castRadioPending = false;
     sendClrAll();  // 丢弃跳转前的从机缓冲。CLR 保持暂停标记。
@@ -1825,16 +2165,15 @@ void ControlPanel::handleAVTransport() {
   } else if (act == "SetPlayMode") {
     body = "";     // 只支持 NORMAL（单曲模式）；连播由控制点自己发 URI
   } else if (act == "Next") {
-    // 控制点"下一首"按钮：如果之前 SetNextAVTransportURI 预载过就直接切，
-    // 否则回成功让控制点自己发 SetAVTransportURI（网易云两种都会走）
+    // SetNextAVTransportURI stores the URI. Opening the stream starts when advancing.
     if (queueNextTrack(true)) {
       LOGD("[AVT] Next → 预载的下一首\n");
     } else {
       LOGD("[AVT] Next（无预载，等控制点发 URI）\n");
     }
   } else if (act == "Previous") {
-    if (m_origin == PlaybackOrigin::Phone && m_previousOrigin == PlaybackOrigin::Phone &&
-        m_previousCastOwner == m_castOwner && playPreviousTrack()) {
+    if ((!m_playlist.empty() || (m_origin == PlaybackOrigin::Phone && m_previousOrigin == PlaybackOrigin::Phone &&
+         m_previousCastOwner == m_castOwner)) && playPreviousTrack()) {
       LOGD("[AVT] Previous → 上一首\n");
     } else {
       LOGD("[AVT] Previous（无上一首记录，等控制点发 URI）\n");
@@ -1843,12 +2182,18 @@ void ControlPanel::handleAVTransport() {
     // 取证：识别控制点发来的未实现动作。响应名沿用真实动作名（act）——
     // 原来一律回 SetAVTransportURIResponse，动作名对不上会被控制点判定设备出错，
     // 后续命令（SetAVTransportURI/Play/Seek）就被它自己停掉了。
-    LOGD("[AVT] 未实现动作（unhandled action）: %s\n", act.c_str());
+    LOGD("[AVT] Unhandled action\n");
   }
 
   String ns = "urn:schemas-upnp-org:service:AVTransport:1";
   String resp = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:" + act + "Response xmlns:u=\"" + ns + "\">" + body + "</u:" + act + "Response></s:Body></s:Envelope>";
+#if LOG_LEVEL >= 2
+  const uint32_t sendUs = micros();
+#endif
   m_server.send(200, "text/xml; charset=utf-8", resp);
+#if LOG_LEVEL >= 2
+  traceReply(sendUs, 0);
+#endif
 }
 
 // ============ ConnectionManager SOAP（GetProtocolInfo 等） ============
@@ -2460,14 +2805,15 @@ void ControlPanel::handleApiControl() {
   }
   if (!m_src) { apiJson(500, "{\"error\":\"no source\"}"); return; }
   if (cmd == "play") {
-    if (m_paused) resumePlayback();      // 暂停 → 恢复（含从机 PLY）
+    if (playlistFetchPending()) {
+      if (m_playlistFetchPaused) resumePlayback();
+    } else if (m_paused) resumePlayback();      // 暂停 → 恢复（含从机 PLY）
     else if (panelRadioMode()) panelPlay();
     else if (!panelPlaybackRecovering() && m_origin != PlaybackOrigin::Radio && m_lastURI.length()) {
-      String replay = m_lastURI;         // startTrack 会重写 m_lastURI，先拷一份
-      startTrack(replay, m_origin);
+      replayCurrentTrack();
     }
   } else if (cmd == "pause") {
-    if (!m_paused && m_lastURI.length()) pausePlayback();   // 与 AVT Pause 同一套
+    if (playlistFetchPending() || (!m_paused && m_lastURI.length())) pausePlayback();   // 与 AVT Pause 同一套
   } else if (cmd == "stop") {
     stopPlayback();                      // 含 m_userStopped / 清 pendingNext / 从机解冻
   } else if (cmd == "next") {
@@ -2496,6 +2842,6 @@ void ControlPanel::handleApiPlay() {
   if (!url.startsWith("http")) { apiJson(400, "{\"error\":\"bad url\"}"); return; }
   if (!m_src) { apiJson(500, "{\"error\":\"no source\"}"); return; }
   startTrack(url, PlaybackOrigin::Local);
-  LOGD("[API] play: %s\n", url.c_str());
+    LOGD("[API] play request\n");
   apiJson(200, "{\"ok\":true}");
 }
