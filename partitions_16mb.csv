@@ -1,0 +1,20 @@
+# partitions_16mb.csv - expose all 16MB flash on N16R8
+# Board def freenove_esp32_s3_wroom ships default_8MB.csv, which only maps the
+# first 8MB; the upper 8MB does not exist in the partition table
+# (board_upload.flash_size=16MB only tells the flasher the chip size).
+#
+# NOTE: comments here must stay ASCII-only. PlatformIO's checkprogsize reads
+# this file with the system locale codec (GBK on zh-CN Windows) and crashes on
+# non-ASCII bytes.
+#
+# Layout: dual OTA app slots (3MB each, app is ~1.2MB) so ArduinoOTA works
+# without a USB cable, plus ~9.8MB data partition for future local cache.
+# 2026-10-20: switched from single 6MB app back to dual slot for OTA.
+#
+# Name,     Type, SubType,  Offset,    Size
+nvs,        data, nvs,      0x9000,    0x5000
+otadata,    data, ota,      0xe000,    0x2000
+app0,       app,  ota_0,    0x10000,   0x300000
+app1,       app,  ota_1,    0x310000,  0x300000
+spiffs,     data, spiffs,   0x610000,  0x9E0000
+coredump,   data, coredump, 0xFF0000,  0x10000

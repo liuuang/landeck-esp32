@@ -1,0 +1,8 @@
+{
+  "name": "player",
+  "version": "1.0.0",
+  "description": "单机播放引擎：解码泵(core0) + PSRAM 抖动缓冲 + I2S 出声泵(core1)，含音量/软限幅/暂停/播完收尾/进度回写。依赖 source_url + i2s_dac + pcmbuf。",
+  "keywords": "audio, i2s, jitter-buffer, player, esp32s3",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

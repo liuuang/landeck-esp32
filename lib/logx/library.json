@@ -1,0 +1,12 @@
+{
+  "name": "logx",
+  "version": "1.0.0",
+  "description": "串口日志分级宏（LOGE/LOGW/LOGI/LOGD/LOGV）：默认只留关键事件，-DLOG_LEVEL=2 放开诊断。头文件库，无源码。",
+  "keywords": "log, serial, debug, log-level",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcDir": ".",
+    "includeDir": "."
+  }
+}

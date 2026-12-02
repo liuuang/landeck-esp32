@@ -1,0 +1,93 @@
+name: Release LanDeck firmware
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mono-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DLNA_OTA_PUBLIC_KEY_PEM: ${{ vars.DLNA_OTA_PUBLIC_KEY_PEM }}
+
+jobs:
+  build:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the tagged LanDeck application
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pio"
+          source "$RUNNER_TEMP/pio/bin/activate"
+          python -m pip install platformio==6.1.18 cryptography==50.0.1
+          python scripts/ota_release.py verify-source .
+          python scripts/ota_release.py --tag "$GITHUB_REF_NAME" --repository "$GITHUB_REPOSITORY" configure "$RUNNER_TEMP/release-config.h"
+          export PLATFORMIO_BUILD_SRC_FLAGS="-include $RUNNER_TEMP/release-config.h"
+          pio run -e mono
+          mkdir "$RUNNER_TEMP/mono-build"
+          cp .pio/build/mono/{firmware,partitions}.bin "$RUNNER_TEMP/mono-build/"
+      - name: Pass the app and partition table to the signing job
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mono-build-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mono-build/
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/mono-build/
+          merge-multiple: true
+      - name: Install the signing tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/signer"
+          "$RUNNER_TEMP/signer/bin/python" -m pip install cryptography==50.0.1
+      - name: Validate the application and sign the manifest
+        env:
+          DLNA_OTA_SIGNING_KEY_PEM: ${{ secrets.DLNA_OTA_SIGNING_KEY_PEM }}
+        run: |
+          "$RUNNER_TEMP/signer/bin/python" scripts/ota_release.py --tag "$GITHUB_REF_NAME" --repository "$GITHUB_REPOSITORY" pack "$RUNNER_TEMP/mono-build" "$RUNNER_TEMP/release"
+      - name: Publish the three verified release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tagged_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq '.sha')
+          if [[ "$tagged_commit" != "$(git rev-parse HEAD)" ]]; then
+            echo "The tag moved since this build started." >&2
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/release"
+          assets=(firmware.bin manifest.txt manifest.sig)
+          release=(--repo "$GITHUB_REPOSITORY")
+          if draft=$(gh release view "$GITHUB_REF_NAME" "${release[@]}" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then
+              echo "This tag already has a published release. Choose a new version." >&2
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" "${release[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" "${release[@]}" --draft=false
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" "${release[@]}" --verify-tag --generate-notes
+          fi

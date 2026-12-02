@@ -1,0 +1,8 @@
+{
+  "name": "settings",
+  "version": "1.0.0",
+  "description": "设备参数（NVS 持久化）：设备名/开机源/音量/缓冲/调音/MCP API 开关与 token。",
+  "keywords": "settings, nvs, preferences, config",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

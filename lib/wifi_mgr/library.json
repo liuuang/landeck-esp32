@@ -1,0 +1,8 @@
+{
+  "name": "wifi_mgr",
+  "version": "1.0.0",
+  "description": "WiFi 配网：NVS 持久化凭据 + 连不上自动开热点配网页（AP 兜底），避免改 WiFi 就要重新烧录。",
+  "keywords": "wifi, provisioning, nvs, captive-portal",
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

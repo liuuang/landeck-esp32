@@ -1,0 +1,54 @@
+LanDeck host tests
+
+Run python test/run_regressions.py from an MSVC Developer Command Prompt
+on Windows or a shell with a C++17 compiler on other systems. Use --cxx to
+select a different compiler. It builds and runs the PCM packet, playback,
+GENA, DLNA reconnect, WAV HTTP and OTA role regressions in temporary directories.
+
+Run python test/wav_http_regression_test.py separately to exercise the actual
+WAV decoder paths with HTTP and I2S stand-ins. It checks PCM frames, short
+duration, EOF and cadence for PCM8 mono/stereo and 44.1 kHz PCM16 stereo,
+plus extended and fragmented chunk framing, truncation and a stalled body.
+The fixture also runs the production input ring across an empty state near
+the end of the buffer, wrapping writes and reading a block across the end.
+The GENA test covers unique SIDs, renewal, replacement and stale requests
+including a cleared session after reconnect.
+Run python test/dlna_reconnect_test.py separately to inject multicast bind
+failure and same-address Wi-Fi recovery into the production control loop.
+The fixture checks whether playback can resume, the previous SID is rejected,
+and the next subscriber receives initial and playing events before SSDP recovers.
+
+Run python test/ota_role_migration_test.py from an MSVC Developer Command
+Prompt on Windows or a shell with a C++17 compiler on other systems. Pass
+--cxx to select a compiler. The test builds production Settings with all three
+default roles. Simulated storage covers missing and saved roles, the pre-install
+write, reloading under different firmware defaults and a failed role write.
+The production scheduling methods run for both Host and Receiver defaults with
+simulated time and worker notification to check the maintenance lead,
+cancellation, storage failure and retry delay.
+The ESP boot-slot switch and self-test still require the OTA hardware checks.
+
+For the OLED check, build setup_qr_fixture.cpp with
+lib/setup_qr/setup_qr.cpp and lib/setup_qr/qrcodegen.c. Compile qrcodegen.c as C.
+Run python test/setup_qr_decode_test.py <fixture executable> with OpenCV and
+NumPy available. It decodes the production QR encoder's bitmap at OLED size.
+
+Run python test/browser_smoke_test.py --channel msedge with Python Playwright,
+OpenCV and Edge available. Omit the channel for Playwright's bundled Chromium.
+The browser test uses firmware scripts and styles with local HTML and HTTP
+fixtures. Setup and daily playback also check the 320 px layout at normal and
+double text size, minimum control size and keyboard focus.
+
+See docs/上机验证清单.md for hardware, network and audio acceptance.
+
+For a connected device in single mode, run
+python test/device_wav_gena_test.py DEVICE_IPV4 --listen HOST_LAN_IPV4.
+Both addresses must be on a network where the ESP32 can reach a temporary
+TCP listener on the host. The test interrupts playback and replaces the
+RenderingControl subscription. It serves silent WAVs and checks completion
+time, advertised duration, fresh SIDs, stale requests and live NOTIFY traffic.
+Use --suite wav or --suite gena to run one part of the check. Add --chunked to
+serve the WAVs with HTTP chunked transfer instead of Content-Length.
+Use --suite wav --wav-faults to serve chunk extensions with a split size line
+and three truncated inputs. These cases check the terminal transport error
+and the duration and position of the audio that actually played.
