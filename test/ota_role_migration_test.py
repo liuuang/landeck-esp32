@@ -71,11 +71,15 @@ def check_install_gate(compiler, work):
     due = source[source.index("bool due("):source.index("bool parseVersion(")]
     versions = source[source.index("bool parseVersion("):source.index("String httpsOrigin(")]
     manifest = source[source.index("bool readField("):source.index("bool usableSlot(")]
+    status = source[source.index("void FirmwareUpdate::publish("):
+                    source.index("bool FirmwareUpdate::setEnabled(")]
+    immediate = source[source.index("bool FirmwareUpdate::requestInstallNow("):
+                       source.index("bool FirmwareUpdate::localUploadAvailable(")]
     upload = source[source.index("bool FirmwareUpdate::localUploadAvailable()"):
                     source.index("void FirmwareUpdate::begin(")]
     install = source[source.index("void FirmwareUpdate::installRelease() {"):]
     constants = re.findall(r"^constexpr (?:uint32_t|time_t) \w+ = [^;]+;", source, re.M)
-    methods = [*constants, due, versions, manifest, upload, gate, install]
+    methods = [*constants, due, versions, manifest, status, immediate, upload, gate, install]
     (work / "install_gate_methods.inc").write_text("\n".join(methods), encoding="utf-8")
     (work / "esp_ota_ops.h").touch()
     (work / "esp_timer.h").write_text("using esp_timer_handle_t = void*;\n", encoding="ascii")

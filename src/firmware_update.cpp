@@ -65,6 +65,7 @@ constexpr uint32_t kHealthMs = 30000;
 constexpr uint32_t kTrialMs = 60000;
 constexpr uint32_t kHealthGapMs = 2000;
 constexpr uint32_t kMaintenanceLeadMs = 100;
+constexpr uint32_t kImmediateStopTimeoutMs = 5000;
 constexpr uint32_t kRetryMs = 5 * 60 * 1000;
 constexpr uint32_t kReadTimeoutMs = 8000;
 constexpr uint32_t kDownloadTimeoutMs = 120000;
@@ -395,6 +396,10 @@ FirmwareUpdate::Status FirmwareUpdate::status() const {
   snapshot.enabled = enabled();
   snapshot.configured = m_configured;
   snapshot.available = m_worker != nullptr;
+  snapshot.canInstallNow = snapshot.state == State::WaitingForIdle && snapshot.availableVersion[0] &&
+      m_worker && m_configured && m_storageOk && m_connected.load() && m_localHealthy.load() &&
+      !m_trialPending.load() && !busy() && !m_requested.load() && !m_localUpload.load() &&
+      m_job.load() == Job::None && m_candidateReady.load() && due(millis(), m_installRetryAt.load());
   return snapshot;
 }
 
@@ -425,6 +430,20 @@ bool FirmwareUpdate::request() {
   if (!m_worker || !m_configured || m_trialPending.load() || busy() || m_localUpload.load() ||
       m_job.load() == Job::StageUpload) return false;
   m_requested.store(true);
+  return true;
+}
+
+bool FirmwareUpdate::requestInstallNow(const char* version) {
+  if (!version || !*version || !status().canInstallNow || !claim(Job::PrepareInstall)) return false;
+  // Own the job before inspecting the candidate: a check or upload can replace it.
+  if (!m_candidateReady.load() || m_localUpload.load() || status().state != State::WaitingForIdle ||
+      strcmp(version, m_candidate.version) != 0) {
+    m_job.store(Job::None);
+    return false;
+  }
+  m_installStarted = millis();
+  m_installNow.store(true);
+  m_busy.store(true);
   return true;
 }
 
@@ -616,8 +635,9 @@ void FirmwareUpdate::trialExpired(void* instance) {
 }
 
 bool FirmwareUpdate::installAllowed() const {
-  return m_connected.load() && m_idleReady.load() && !m_trialPending.load() &&
-         (m_localUpload.load() || enabled() || m_candidateManual.load());
+  if (!m_connected.load() || m_trialPending.load()) return false;
+  if (m_installNow.load()) return m_stopped.load() && m_localHealthy.load();
+  return m_idleReady.load() && (m_localUpload.load() || enabled() || m_candidateManual.load());
 }
 
 bool FirmwareUpdate::claim(Job job) {
@@ -641,6 +661,8 @@ void FirmwareUpdate::tick(bool connected, bool stopped, bool localHealthy) {
   }
 
   m_connected.store(connected);
+  m_stopped.store(stopped);
+  m_localHealthy.store(localHealthy);
   if (!stopped || !localHealthy) {
     m_trackingIdle = false;
   } else if (!m_trackingIdle) {
@@ -650,14 +672,24 @@ void FirmwareUpdate::tick(bool connected, bool stopped, bool localHealthy) {
   const bool idle = m_trackingIdle && now - m_idleSince >= kIdleMs;
   m_idleReady.store(idle);
   if (m_job.load() == Job::PrepareInstall) {
-    if (!installAllowed()) {
+    const bool immediate = m_installNow.load();
+    const bool allowed = installAllowed();
+    const uint32_t elapsed = now - m_installStarted;
+    if ((!immediate && !allowed) ||
+        (immediate && (!connected || !localHealthy || (!stopped && elapsed >= kImmediateStopTimeoutMs)))) {
+      if (immediate) {
+        publish(State::WaitingForIdle, !connected || !localHealthy ?
+            "Immediate update canceled before installation" : "Playback did not stop in time for installation");
+      }
+      m_installNow.store(false);
       m_busy.store(false);
       m_job.store(Job::None);
-    } else if (now - m_installStarted >= kMaintenanceLeadMs) {
+    } else if (allowed && elapsed >= kMaintenanceLeadMs) {
       if (m_prepareInstall && !m_prepareInstall()) {
         discardLocalUpload();
         m_installRetryAt.store(millis() + kRetryMs);
         publish(State::Error, "Could not save the active device role before updating");
+        m_installNow.store(false);
         m_busy.store(false);
         m_job.store(Job::None);
       } else {
@@ -774,6 +806,7 @@ void FirmwareUpdate::installRelease() {
     }
     m_installRetryAt.store(millis() + kRetryMs);
     publish(State::Error, message, 0, candidate.version);
+    m_installNow.store(false);
     m_busy.store(false);
   };
   if (!installAllowed() || !m_candidateReady.load()) {

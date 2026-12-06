@@ -49,6 +49,8 @@ public:
   virtual StreamKind streamKind() const { return StreamKind::Unknown; }
   virtual String streamStationName() const { return {}; }
   virtual void setLiveRecoveryManaged(bool enabled) {}
+  virtual void manageCurrentLive(uint32_t generation) {}
+  virtual void setOpenDeferred(bool defer) {}
   // 每周期调用（解码泵）
   virtual void loop() = 0;
   // 状态

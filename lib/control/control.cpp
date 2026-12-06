@@ -332,7 +332,7 @@ void ControlPanel::loop() {
         m_trackEndedOffline = false;
         onTrackEnded();
       }
-      if (!m_radioSelected && m_origin != PlaybackOrigin::Radio)
+      if ((!m_radioSelected && m_origin != PlaybackOrigin::Radio) || hasRadioCast())
         pollTransportState();
       tickDirectStation();
       if (!playlistFetchPending()) tickRadio();
@@ -360,8 +360,23 @@ void ControlPanel::loop() {
 bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rememberPrevious,
                               size_t playlistIndex) {
   if (!m_src) return false;
+  RadioCatalog::Station interruptedStation;
+  bool interruptedRadio = false;
+  if (origin == PlaybackOrigin::Phone && m_radio && m_radioSelected && m_origin == PlaybackOrigin::Radio &&
+      !m_paused && !m_userStopped && sourceOutputActive()) {
+    const int index = m_radio->indexOf(m_radio->selectedId());
+    interruptedRadio = index >= 0 && m_radio->station(index, interruptedStation) &&
+                       interruptedStation.url == m_lastURI;
+  }
   m_src->setLiveRecoveryManaged(origin == PlaybackOrigin::Radio);
   if (!m_src->play(url.c_str())) return false;
+  if (origin != PlaybackOrigin::Phone || m_origin != PlaybackOrigin::Phone) {
+    clearRadioReturn();
+    if (interruptedRadio) {
+      m_returnRadioId = std::move(interruptedStation.id);
+      m_returnRadioUrl = std::move(interruptedStation.url);
+    }
+  }
   cancelPlaylistFetch();
   m_playlistAdvancePending = false;
   if (playlistIndex == NoPlaylistTrack) clearPlaylist();
@@ -381,8 +396,10 @@ bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rem
   m_castRadioPending = false;
   if (origin != PlaybackOrigin::Radio) resetRadioRecovery();
   m_pendingNext = "";       // 显式开始的曲目优先于尚未消费的待播请求。
+  const bool newPhoneSession = origin == PlaybackOrigin::Phone &&
+                               (m_origin != PlaybackOrigin::Phone || m_userStopped);
   if (url != m_lastURI || origin != m_origin) {
-    if (rememberPrevious && m_currentWasPlayed &&
+    if (rememberPrevious && !newPhoneSession && m_currentWasPlayed &&
         origin != PlaybackOrigin::Radio && m_origin != PlaybackOrigin::Radio) {
       m_previousURI = m_lastURI;
       m_previousOrigin = m_origin;
@@ -391,9 +408,11 @@ bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rem
     m_currentWasPlayed = false;
   }
   m_origin = origin;
+  if (origin != PlaybackOrigin::Radio) m_radioCastOwner = IPAddress();
   m_radioSelected = origin == PlaybackOrigin::Radio;
   if (origin == PlaybackOrigin::Phone) m_phoneURI = url;
   m_lastURI = url;
+  if (newPhoneSession) m_previousURI = "";
   bool wasPaused = m_paused;
   m_paused = false; m_pauseNotified = false;
   m_stopSent = false;
@@ -405,9 +424,8 @@ bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rem
   // 只能靠这个起点让过渡窗到期(8s)后的 STOPPED 兜底能发出去，控制点才会切走。
   m_falseSince = millis();
   m_lastRunning = false;        // 让起播边沿能再次触发 PLAYING
-  // ⚠️ 延后 100ms 再测状态：play() 之后出声泵还没处理 flush，isRunning() 仍会把上一首
-  // 未出声的积压算成"在播"（SourceURL::isRunning 含下游 backlog）。这段残影若被当成
-  // 新曲起播边沿，过渡窗会被提前清掉 → 残影消失后又误报 STOPPED（P1 就白修了）。
+  // Keep the regular state polling cadence. A new single-device phone track
+  // can report its first write early because SourceURL counts output by generation.
   m_runningChkMs = millis();
   if (origin != PlaybackOrigin::Radio && m_radio &&
       !m_radio->setSelection(false, "")) {
@@ -417,6 +435,12 @@ bool ControlPanel::startTrack(const String& url, PlaybackOrigin origin, bool rem
   if (origin != PlaybackOrigin::Radio) sendEventLastChange("TRANSITIONING");
   if (wasPaused) sendAllSlaves("PLY");  // 先清掉上一首，再解除从机冻结。
   return true;
+}
+
+void ControlPanel::clearRadioReturn() {
+  m_returnRadioId = "";
+  m_returnRadioUrl = "";
+  m_castRadioPending = false;
 }
 
 void ControlPanel::clearPlaylist() {
@@ -479,7 +503,6 @@ bool ControlPanel::beginPlaylistFetch(const String& uri, const IPAddress& contro
     cancelPlaylistFetch();
     return false;
   }
-  m_castRadioPending = false;
   sendEventLastChange("TRANSITIONING");
   return true;
 }
@@ -629,10 +652,18 @@ bool ControlPanel::startQueuedNextTrack() {
   return true;
 }
 
-bool ControlPanel::playPreviousTrack() {
+bool ControlPanel::canPlayPreviousTrack() const {
   if (playlistFetchPending()) return false;
+  if (!m_playlist.empty()) return canStepPlaylist(-1);
+  return !m_previousURI.isEmpty() &&
+         (m_origin != PlaybackOrigin::Phone ||
+          (!m_userStopped && m_castOwner != IPAddress() && m_previousOrigin == PlaybackOrigin::Phone &&
+           m_previousCastOwner == m_castOwner));
+}
+
+bool ControlPanel::playPreviousTrack() {
+  if (!canPlayPreviousTrack()) return false;
   if (!m_playlist.empty()) return stepPlaylist(-1);
-  if (m_previousURI.isEmpty()) return false;
   String next = std::move(m_nextURI);
   m_nextURI = "";
   if (!startTrack(m_previousURI, m_previousOrigin, false)) {
@@ -874,7 +905,7 @@ void ControlPanel::stopPlayback() {
   m_playlistAdvancePending = false;
   m_playbackRecovery = PlaybackRecovery::None;
   m_trackEndedOffline = false;
-  m_castRadioPending = false;
+  clearRadioReturn();
   m_radioStartPending = false;
   resetRadioRecovery();
   m_userStopped = true;         // 用户主动停止：兜底分支不得自动推进预载的下一首
@@ -968,6 +999,7 @@ void ControlPanel::sendRcLastChange() {
 // 会闪一下 false；用 ≥250ms 持续 false 才报 STOPPED，并叠加 seek 抑制窗。
 void ControlPanel::pollTransportState() {
   if (!m_src || playlistFetchPending()) return;
+  if (hasRadioCast() && (m_radioStartPending || m_radioOpening || m_radioRetryPending)) return;
   if (!m_paused && m_playlistAdvancePending) {
     m_playlistAdvancePending = false;
     if (stepPlaylist(1)) return;
@@ -976,7 +1008,14 @@ void ControlPanel::pollTransportState() {
   // 自动推进等待恢复。暂停中明确按下 Next 则直接切曲。
   if (!m_paused && m_pendingNext.length()) startQueuedNextTrack();
   const uint32_t now = millis();
-  if (now - m_runningChkMs < 100) return;
+  if (now - m_runningChkMs < 100) {
+    if (m_origin != PlaybackOrigin::Phone) return;
+    const bool pauseEdge = m_paused && !m_pauseNotified;
+    const bool firstLocalWrite = m_player && !m_lastRunning && !m_currentWasPlayed &&
+                                 !m_paused && !m_userStopped && m_src->lastOutputPcmMs() &&
+                                 sourceOutputActive();
+    if (!pauseEdge && !firstLocalWrite) return;
+  }
   m_runningChkMs = now;
   if (m_paused) {
     // 暂停：audioI2S isRunning=false 属预期，不做停止检测；发一次 PAUSED_PLAYBACK
@@ -1035,6 +1074,7 @@ void ControlPanel::pollTransportState() {
       LOGD("[AVT] 停止边沿 → 有预载下一首，改为推进（不报 STOPPED）\n");
       return;
     }
+    if (failed) clearRadioReturn();
     // 播完/停止 → STOPPED。发送失败(网络瞬时抖动)不清订阅、不置 stopSent，
     // 1s 后重试——错过 STOPPED 网易云就不会切下一首。
     if (sendEventLastChange("STOPPED")) {
@@ -1070,8 +1110,9 @@ void ControlPanel::onTrackEnded() {
   } else if (!m_stopSent) {
     LOGD("[AVT] 曲目播完 → STOPPED 发送失败，等待 poll 兜底重试\n");
   }
-  if (m_origin == PlaybackOrigin::Phone && !m_castRadioPending && m_set &&
-      m_set->castRadioDelaySeconds() && panelRadioHasStations()) {
+  if (m_origin == PlaybackOrigin::Phone && m_src->streamKind() != Source::StreamKind::Live &&
+      !m_castRadioPending && !m_returnRadioId.isEmpty() &&
+      m_set && m_set->castRadioDelaySeconds()) {
     m_phoneEndedAt = millis();
     m_castRadioPending = true;
   }
@@ -1316,7 +1357,7 @@ bool ControlPanel::sendEventLastChange(const char* state) {
 const String& ControlPanel::avtCurrentUri() const {
   static const String empty;
   if (playlistFetchPending()) return m_playlistFetchUri;
-  if (m_radioSelected) return empty;
+  if (m_radioSelected) return hasRadioCast() ? m_lastURI : empty;
   return m_origin == PlaybackOrigin::Radio ? m_phoneURI : m_lastURI;
 }
 
@@ -1349,13 +1390,15 @@ bool ControlPanel::sourceOutputActive() const {
 
 const char* ControlPanel::avtActions() const {
   if (avtCurrentUri().isEmpty()) return "";
+  if (hasRadioCast()) return "Play,Stop";
   return m_origin == PlaybackOrigin::Radio ? "Play,Next" : "Play,Pause,Stop,Seek,Next,Previous";
 }
 
 const char* ControlPanel::avtState() const {
   if (avtCurrentUri().isEmpty()) return "NO_MEDIA_PRESENT";
   if (playlistFetchPending()) return m_playlistFetchPaused ? "PAUSED_PLAYBACK" : "TRANSITIONING";
-  if (m_origin == PlaybackOrigin::Radio || m_userStopped) return "STOPPED";
+  if (hasRadioCast() && m_radioStartPending) return "TRANSITIONING";
+  if ((m_origin == PlaybackOrigin::Radio && !hasRadioCast()) || m_userStopped) return "STOPPED";
   const char* state = panelStateLabel();
   if (!strcmp(state, "PAUSED")) return "PAUSED_PLAYBACK";
   if (!strcmp(state, "PLAYING")) return "PLAYING";
@@ -1364,6 +1407,7 @@ const char* ControlPanel::avtState() const {
 }
 
 const char* ControlPanel::avtTransportStatus() const {
+  if (hasRadioCast() && m_radioFailed) return "ERROR_OCCURRED";
   if (m_radioSelected || playlistFetchPending()) return "OK";
   return panelPlaybackRecoveryFailed() ||
       (m_src && m_origin != PlaybackOrigin::Radio && !m_userStopped && m_src->connectionFailed())
@@ -1971,12 +2015,30 @@ void ControlPanel::handleAVTransport() {
     replyFault(701, "Transition not available");
     return;
   }
+  // Commit the new URI and position now. Only release the HTTP open after the SOAP reply.
+  const bool mayOpenTrack = act == "SetAVTransportURI" || act == "Play" || act == "Next" || act == "Previous";
+  struct DeferredOpen {
+    Source* source;
+    ~DeferredOpen() { if (source) source->setOpenDeferred(false); }
+  } deferredOpen{mayOpenTrack ? m_src : nullptr};
+  if (deferredOpen.source) deferredOpen.source->setOpenDeferred(true);
+
   String body = "";
+  const char* eventAfterReply = nullptr;
 
   if (!loadingPlaylist && m_radioSelected && (act == "SetNextAVTransportURI" || act == "Play" || act == "Pause" ||
                           act == "Stop" || act == "Next" || act == "Previous")) {
-    // Transport-only requests can arrive late from the previous phone session.
-    LOGD("[AVT] %s ignored while radio owns playback\n", act.c_str());
+    if (hasRadioCast() && controller == m_radioCastOwner) {
+      if (act == "Stop" || act == "Pause") {
+        m_radioStartPending = false;
+        stopPlayback();
+        sendEventLastChange("STOPPED");
+      } else if (act == "Play" && m_userStopped && !m_radioStartPending) {
+        requestRadioPlayback();
+        m_radioCastOwner = controller;
+        sendEventLastChange("TRANSITIONING");
+      }
+    }
   } else if (act == "SetAVTransportURI" || act == "SetNextAVTransportURI") {
     const bool next = act == "SetNextAVTransportURI";
     String url;
@@ -2016,7 +2078,8 @@ void ControlPanel::handleAVTransport() {
         }
         sendEventLastChange(avtState());
       }
-    } else if (!(m_src && MusicPlaylist::isM3uUri(url) && beginPlaylistFetch(url, controller))) {
+    } else if (!startSomaFmCast(url, controller) &&
+               !(m_src && MusicPlaylist::isM3uUri(url) && beginPlaylistFetch(url, controller))) {
       String previousNext = std::move(m_nextURI);
       m_nextURI = "";
       if (!startTrack(url, PlaybackOrigin::Phone)) {
@@ -2086,6 +2149,8 @@ void ControlPanel::handleAVTransport() {
       cancelPlaylistFetch();
       if (loadingPlaylist) sendEventLastChange(avtState());
     } else {
+      if (m_origin == PlaybackOrigin::Phone && !m_userStopped && !m_stopSent && !m_lastURI.isEmpty())
+        eventAfterReply = "STOPPED";
       stopPlayback();
     }
   } else if (act == "GetPositionInfo") {
@@ -2135,6 +2200,8 @@ void ControlPanel::handleAVTransport() {
     // 原来先 sendAllSlaves("PLY") + m_paused=false，控制点若紧接着发 Play 就会
     // 变成"跳转后再从头播"的观感；而且这一步让"暂停中拖进度条"直接失控。
     bool wasPaused = m_paused;
+    const bool notifySeek = m_origin == PlaybackOrigin::Phone && !wasPaused &&
+                            std::strcmp(avtState(), "TRANSITIONING") != 0;
     if (!m_src->seek(target)) {
       replyFault(710, "Seek mode not supported"); return;   // 如非 mp3/库判定不可续传
     }
@@ -2155,6 +2222,12 @@ void ControlPanel::handleAVTransport() {
         m_stopSent = false;
       }
       LOGD("[AVT] Seek → %us\n", (unsigned)target);
+      if (m_origin == PlaybackOrigin::Phone) {
+        m_lastRunning = false;
+        m_falseSince = millis();
+        m_stopSent = false;
+        if (notifySeek) eventAfterReply = "TRANSITIONING";
+      }
     }
   } else if (act == "GetCurrentTransportActions") {
     // 网易云/部分控制点靠这个决定"进度条能不能拖"：不实现或回空 → 拖动被禁用
@@ -2166,7 +2239,7 @@ void ControlPanel::handleAVTransport() {
     body = "";     // 只支持 NORMAL（单曲模式）；连播由控制点自己发 URI
   } else if (act == "Next") {
     // SetNextAVTransportURI stores the URI. Opening the stream starts when advancing.
-    if (queueNextTrack(true)) {
+    if (queueNextTrack(true) && (m_pendingNext.isEmpty() || startQueuedNextTrack())) {
       LOGD("[AVT] Next → 预载的下一首\n");
     } else {
       LOGD("[AVT] Next（无预载，等控制点发 URI）\n");
@@ -2194,6 +2267,7 @@ void ControlPanel::handleAVTransport() {
 #if LOG_LEVEL >= 2
   traceReply(sendUs, 0);
 #endif
+  if (eventAfterReply && sendEventLastChange(eventAfterReply) && act == "Stop") m_stopSent = true;
 }
 
 // ============ ConnectionManager SOAP（GetProtocolInfo 等） ============
@@ -2553,14 +2627,14 @@ void ControlPanel::renderSettingsPage(int status, bool securityExpanded, const c
       page += F("<p class='status-ok' role='status'>已保存投播设置。</p>");
     }
     page += F("<form method='post' action='/settings/cast'>"
-              "<label for='cast-radio-delay'>切回电台前等待（秒）</label>"
+              "<label for='cast-radio-delay'>从电台进入投播后，播完等待多久回原台（秒）</label>"
               "<input id='cast-radio-delay' name='seconds' type='number' inputmode='numeric' "
               "min='0' max='");
     page += String(Settings::CastRadioDelayMaxSeconds);
     page += F("' step='1' required aria-describedby='cast-radio-delay-note' value='");
     page += String(m_set->castRadioDelaySeconds());
     page += F("'><small id='cast-radio-delay-note' class='field-note'>"
-              "手机曲目播完后开始计时。等待期间收到下一首会直接接播。填 0 则保持投播等待。"
+              "最后一首播完后开始计时。等待期间收到下一首会直接接播。填 0 则关闭自动回原台。"
               "</small><div class='actions'><button type='submit'>保存投播设置</button>"
               "</div></form></section>");
   }

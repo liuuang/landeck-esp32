@@ -1,4 +1,5 @@
 #include "control.h"
+#include "logx.h"
 #include <cstring>
 
 namespace {
@@ -46,19 +47,22 @@ const char* ControlPanel::directStationState() const {
   return "unknown";
 }
 
-RadioCatalog::Result ControlPanel::storeDirectStation() {
+RadioCatalog::Result ControlPanel::storePlayingStation(bool select) {
   using Result = RadioCatalog::Result;
   if (!RadioCatalog::validUrl(m_lastURI)) return Result::Invalid;
-  if (m_radio->containsUrl(m_lastURI)) return Result::Ok;
+  if (!select && m_radio->containsUrl(m_lastURI)) return Result::Ok;
   RadioCatalog::Station station;
   station.url = m_lastURI;
   station.name = m_src->streamStationName();
+  const auto save = [&]() {
+    return select ? m_radio->selectOrAdd(station) : m_radio->add(&station, 1);
+  };
   if (!station.name.isEmpty()) {
-    const Result named = m_radio->add(&station, 1);
+    const Result named = save();
     if (named != Result::Invalid) return named;
   }
   station.name = stationNameFromHost(m_lastURI);
-  return m_radio->add(&station, 1);
+  return save();
 }
 
 bool ControlPanel::saveDirectStation(uint32_t expectedSession, String& error) {
@@ -73,7 +77,7 @@ bool ControlPanel::saveDirectStation(uint32_t expectedSession, String& error) {
     return false;
   }
   using Result = RadioCatalog::Result;
-  const Result result = storeDirectStation();
+  const Result result = storePlayingStation(false);
   if (result == Result::Ok || result == Result::Duplicate) {
     m_directSave = DirectStationSave::Saved;
     return true;
@@ -90,7 +94,35 @@ void ControlPanel::tickDirectStation() {
       m_src->streamKind() != Source::StreamKind::Live || m_src->connectionFailed() ||
       !m_src->isRunning() || !m_src->hasDecodedAudio() || m_src->positionSec() == 0) return;
   using Result = RadioCatalog::Result;
-  const Result result = storeDirectStation();
+  const Result result = storePlayingStation(false);
   m_directSave = result == Result::Ok || result == Result::Duplicate
       ? DirectStationSave::Saved : DirectStationSave::Failed;
+}
+
+void ControlPanel::tickLiveRadioCast() {
+  if (!m_radio || !m_src || m_origin != PlaybackOrigin::Phone || m_paused || m_userStopped ||
+      !m_playlist.empty() || !m_nextURI.isEmpty() || !m_pendingNext.isEmpty() ||
+      m_src->streamKind() != Source::StreamKind::Live || m_src->durationSec() ||
+      m_src->connectionFailed() || !sourceOutputActive() || !m_src->positionSec()) return;
+
+  const uint32_t generation = m_src->generation();
+  if (m_liveCastCheckedGeneration == generation) return;
+  m_liveCastCheckedGeneration = generation;
+  if (storePlayingStation(true) != RadioCatalog::Result::Ok) {
+    LOGW("[RADIO] Could not save live phone stream, keeping current cast");
+    return;
+  }
+
+  // The decoder and output tasks keep playing the same generation.
+  m_src->setLiveRecoveryManaged(true);
+  m_src->manageCurrentLive(generation);
+  clearRadioReturn();
+  resetRadioRecovery();
+  m_radioCastOwner = m_castOwner;
+  m_phoneURI = "";
+  m_previousURI = "";
+  m_origin = PlaybackOrigin::Radio;
+  m_radioSelected = true;
+  m_transitionUntil = 0;
+  sendEventLastChange(avtState());
 }

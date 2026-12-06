@@ -60,6 +60,7 @@ public:
   bool saveDeviceName(const char* name);
   DeviceRole role() const { return m_role; }
   bool saveRole(DeviceRole role);
+  static constexpr uint16_t CastRadioDelayDefaultSeconds = 10;
   static constexpr uint16_t CastRadioDelayMaxSeconds = 300;
   uint16_t castRadioDelaySeconds() const { return m_castRadioDelaySeconds; }
   bool saveCastRadioDelaySeconds(uint16_t seconds);
@@ -84,7 +85,7 @@ private:
   AppSettings m_s;
   DisplaySettings m_display;
   DeviceRole m_role = DeviceRole::Single;
-  uint16_t m_castRadioDelaySeconds = 0;
+  uint16_t m_castRadioDelaySeconds = CastRadioDelayDefaultSeconds;
   bool m_firstBoot = false;
   bool load();
   void setTuning(const TuningParameters& tuning);

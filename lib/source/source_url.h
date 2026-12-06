@@ -24,6 +24,8 @@ public:
   bool seek(uint32_t targetSec) override;
   void setVolume(int volume) override { m_volume.store(constrain(volume, 0, 21)); }
   void setLiveRecoveryManaged(bool enabled) override { m_liveRecoveryManaged.store(enabled); }
+  void manageCurrentLive(uint32_t current) override { m_manageLiveGeneration.store(current); }
+  void setOpenDeferred(bool defer) override { m_openDeferred.store(defer); }
   void setInputBufferPSRAM(uint32_t bytes) { m_inBufPSRAM = bytes; }
 
   void loop() override { service(true); }
@@ -109,6 +111,8 @@ private:
   std::atomic<int> m_volume{12};
   std::atomic<bool> m_userPaused{false};
   std::atomic<bool> m_liveRecoveryManaged{false};
+  std::atomic<uint32_t> m_manageLiveGeneration{0};
+  std::atomic<bool> m_openDeferred{false};
   std::atomic<bool> m_networkSuspended{false};
   std::atomic<bool> m_suspendRequested{false};
 

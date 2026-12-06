@@ -28,6 +28,7 @@ public:
   bool radioMode() const { return m_blob[1] == 1; }
   bool hasSavedMode() const { return m_blob[3] == 1; }
   bool setSelection(bool radioMode, const String& id);
+  Result selectOrAdd(const Station& station);
   Result add(const Station* stations, size_t count);
   Result edit(const String& id, const Station& replacement);
   Result remove(const String& id);
@@ -40,6 +41,8 @@ private:
   static constexpr size_t HeaderBytes = 14;
 
   bool commit(const uint8_t* data, size_t size);
+  bool saveSelection(bool enabled, uint32_t selection);
+  Result addStations(const Station* stations, size_t count, bool selectFirst);
   bool validateStored() const;
   void setDefaults();
   void refreshSelection();

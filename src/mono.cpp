@@ -462,7 +462,20 @@ static void loopOnce() {
   }
   control.loop();
   const bool connected = refreshNetworkServices();
-  const bool stopped = activeRole == DeviceRole::Slave ? LanDeckReceiver::idleForUpdate() : control.idleForUpdate();
+  bool stopped;
+  if (activeRole == DeviceRole::Slave) {
+    stopped = LanDeckReceiver::idleForUpdate();
+  } else if (update.immediateInstallInProgress()) {
+    // Maintenance can queue the radio to resume if installing fails. Wait for the
+    // stopped source and its remaining PCM, independently of that queued intent.
+    stopped = !source || !source->isRunning();
+    if (stopped && audioOk && activeRole == DeviceRole::Single) {
+      const auto output = player.stats();
+      stopped = !output.playing && !output.ringBytes && !output.pendingBytes;
+    }
+  } else {
+    stopped = control.idleForUpdate();
+  }
   update.tick(connected && !restartPending(), stopped,
               settingsOk && wifi.healthy() && audioOk && !restartPending());
   const bool playable = connected && !update.busy() && !restartPending();

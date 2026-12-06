@@ -33,13 +33,22 @@ static uint32_t now = 0;
 static uint32_t millis() { return now; }
 using i2s_port_t = int;
 static void i2s_zero_dma_buffer(int) {}
-static int MP3Decode(...) { assert(false); return -1; }
+static unsigned mp3Decodes = 0, flacDecodes = 0;
+static int MP3Decode(uint8_t*, int* bytesLeft, int16_t*, int) {
+  ++mp3Decodes;
+  --*bytesLeft;
+  return 0;
+}
 static int AACDecode(...) { assert(false); return -1; }
-static int FLACDecode(...) { assert(false); return -1; }
+static int FLACDecode(uint8_t*, int* bytesLeft, int16_t*) {
+  ++flacDecodes;
+  --*bytesLeft;
+  return 0;
+}
 #define STUB_CODEC(prefix) \
-  static int prefix##GetChannels() { return 0; } \
-  static int prefix##GetSampRate() { return 0; } \
-  static int prefix##GetBitsPerSample() { return 0; } \
+  static int prefix##GetChannels() { return 2; } \
+  static int prefix##GetSampRate() { return 44100; } \
+  static int prefix##GetBitsPerSample() { return 16; } \
   static int prefix##GetBitrate() { return 0; } \
   static int prefix##GetOutputSamps() { return 0; }
 STUB_CODEC(MP3)
@@ -129,6 +138,7 @@ public:
   }
   uint32_t getAudioFileDuration();
   static void testBitrateDuration();
+  static void testWebFileCadenceReset();
   bool running() const { return m_f_running; }
   size_t dacFrames = 0;
   std::string metadata;
@@ -224,6 +234,49 @@ void Audio::testBitrateDuration() {
   for (uint32_t codec : {CODEC_M4A, CODEC_AAC, CODEC_RAW}) {
     decoder.m_codec = codec;
     assert(decoder.getAudioFileDuration() == 15);
+  }
+}
+
+void Audio::testWebFileCadenceReset() {
+  const std::vector<uint8_t> body(2 * wavBlockBytes);
+  // Advertise more body data so neither file takes the EOF decode path.
+  const uint32_t length = static_cast<uint32_t>(body.size() + 1);
+  for (unsigned previousTicks : {3u, 4u, 5u}) {
+    Response mp3{body, body.size()};
+    Response flac{body, body.size()};
+    Audio decoder(mp3, length);
+    const auto enterFileBody = [&](uint32_t codec, Response& response) {
+      decoder._client = &response;
+      activeResponse = &response;
+      decoder.InBuff.resetBuffer();
+      decoder.m_codec = codec;
+      decoder.m_f_firstCall = true;
+      decoder.m_f_playing = true;
+      decoder.m_controlCounter = 100;
+    };
+
+    mp3Decodes = flacDecodes = 0;
+    enterFileBody(CODEC_MP3, mp3);
+    for (unsigned tick = 1; tick <= 6 + previousTicks; ++tick) {
+      decoder.tick();
+      assert(mp3Decodes == (tick >= 6 ? 1u : 0u));
+    }
+
+    enterFileBody(CODEC_FLAC, flac);
+    unsigned ticksToDecode = 0;
+    while (!flacDecodes && ticksToDecode < 256) {
+      decoder.tick();
+      ++ticksToDecode;
+    }
+    if (ticksToDecode != 2) {
+      std::fprintf(stderr, "FLAC first decode after %u ticks following %u pending MP3 ticks\n",
+                   ticksToDecode, previousTicks);
+    }
+    assert(ticksToDecode == 2 && flacDecodes == 1);
+    decoder.tick();
+    assert(flacDecodes == 1);
+    decoder.tick();
+    assert(flacDecodes == 2);
   }
 }
 
@@ -537,6 +590,7 @@ int main(int argc, char* argv[]) {
   }
   assert(argc == 1);
   Audio::testBitrateDuration();
+  Audio::testWebFileCadenceReset();
   testAudioBufferWrap();
   for (bool contentLength : {false, true}) {
     for (bool paceOnI2s : {false, true}) {
@@ -555,5 +609,5 @@ int main(int argc, char* argv[]) {
   testOpenEndedWav(false, false);
   testOpenEndedWav(true, true);
   assert(WavPcm::durationSeconds(UINT32_MAX, 1411200) == 0);
-  std::puts("PASS: HTTP WAV, live HTTP framing and ICY metadata, buffer wrap and truncated tails");
+  std::puts("PASS: HTTP WAV, live HTTP framing and ICY metadata, buffer wrap, truncated tails and compressed file cadence");
 }

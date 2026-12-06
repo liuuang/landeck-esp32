@@ -811,6 +811,78 @@ def exercise_firmware_upload(page, origin, requests):
         assert body == expected
 
 
+
+def check_firmware_update(page):
+    source = "src/device_web.cpp"
+    script = firmware_script(source, "OTAUI")
+    form_start = cpp_literal_group(source, '"<form id=\'firmware-install-now\'')
+    form_end = cpp_literal_group(source, '"\'><p id=\'firmware-install-impact\'')
+    status_start = cpp_literal_group(source, '"<section id=\'firmware-update-panel\'')
+    feedback = cpp_literal_group(source, '"<p id=\'firmware-install-feedback\'')
+    upload = cpp_literal_group(source, '"<form id=\'firmware-upload\'')
+    candidate = ""
+    update_status = "正在检查签名发布信息"
+    installs = []
+
+    def fragment():
+        form = form_start + candidate + form_end if candidate else ""
+        return f"<div id='firmware-update-state'><p>{update_status}</p>{form}</div>"
+
+    def status(route):
+        route.fulfill(content_type="text/html; charset=utf-8", body=fragment())
+
+    def install(route):
+        nonlocal candidate, update_status
+        request = route.request
+        fields = parse_qs(request.post_data)
+        assert request.method == "POST" and request.headers["origin"] == ORIGIN
+        assert fields == {"inline": ["1"], "version": [candidate]}
+        installs.append(candidate)
+        if len(installs) == 1:
+            candidate = "1.3.0"
+            route.fulfill(status=409, content_type="text/plain; charset=utf-8", body="版本已变更，请重试。")
+        else:
+            candidate = ""
+            update_status = "正在验证并写入固件"
+            route.fulfill(status=202, content_type="text/plain; charset=utf-8", body="已安排更新。")
+
+    markup = status_start + fragment() + feedback + "</section>"
+    markup += upload + "<script defer src='/assets/firmware-update.js'></script>"
+    page.route(ORIGIN + "/update", lambda route: route.fulfill(
+        content_type="text/html; charset=utf-8", body=fixture_document(markup)))
+    page.route(ORIGIN + "/update/status", status)
+    page.route(ORIGIN + "/update/install", install)
+    page.route(ORIGIN + "/assets/firmware-update.js", lambda route: route.fulfill(
+        content_type="application/javascript; charset=utf-8", body=script))
+    page.route(ORIGIN + "/assets/firmware-upload.js", lambda route: route.fulfill(
+        content_type="application/javascript; charset=utf-8",
+        body=firmware_script("src/web_assets/firmware_upload_script.h", "LANDECKJS")))
+
+    page.goto(ORIGIN + "/update")
+    start = page.get_by_role("button", name="立即更新")
+    expect(start).to_have_count(0)
+    manifest = page.get_by_label("发布清单（manifest.txt）")
+    manifest.set_input_files({"name": "manifest.txt", "mimeType": "text/plain", "buffer": b"metadata"})
+
+    candidate = "1.2.0"
+    update_status = "已确认新版本，等待停止播放"
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(start).to_be_visible()
+    expect(page.locator("#firmware-install-impact")).to_contain_text("停止当前播放")
+    expect(page.locator("#firmware-install-impact")).to_contain_text("自动重启")
+    start.click()
+    notice = page.locator("#firmware-install-feedback")
+    expect(notice).to_have_text("版本已变更，请重试。")
+    expect(page.locator("#firmware-install-now input[name=version]")).to_have_value("1.3.0")
+    expect(start).to_be_focused()
+    start.click()
+    expect(notice).to_have_text("已安排更新。")
+    expect(page.locator("#firmware-update-state")).to_have_text("正在验证并写入固件")
+    expect(start).to_have_count(0)
+    expect(manifest).to_have_value(re.compile(r"manifest\.txt$"))
+    assert installs == ["1.2.0", "1.3.0"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", help="installed Playwright browser channel such as msedge")
@@ -818,7 +890,7 @@ def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=options.channel)
         for check in (check_wifi, check_playback, check_direct_url, check_playlist, check_playlist_without_script,
-                      check_tuning_volume, check_firmware_upload):
+                      check_tuning_volume, check_firmware_upload, check_firmware_update):
             page = browser.new_page(viewport={"width": 320, "height": 844}, is_mobile=True, has_touch=True,
                                     java_script_enabled=check is not check_playlist_without_script)
             errors = []
@@ -827,7 +899,7 @@ def main():
             assert not errors, errors
             page.close()
         browser.close()
-    print("PASS: Wi-Fi, daily playback, tuning volume, direct URL, playlist and signed firmware upload workflows, "
+    print("PASS: Wi-Fi, daily playback, tuning volume, direct URL, playlist, signed firmware upload and immediate update workflows, "
           "320 px reflow, 200% text and keyboard focus")
 
 

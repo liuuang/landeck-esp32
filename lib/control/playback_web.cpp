@@ -279,7 +279,7 @@ uint8_t ControlPanel::webTrackActions() const {
   if (panelRadioMode()) return panelRadioHasStations() && m_radio->count() > 1 ? Previous | Next : 0;
   if (m_playlistAdvancePending || !m_pendingNext.isEmpty()) return 0;
   uint8_t actions = 0;
-  if (m_playlist.empty() ? !m_previousURI.isEmpty() : canStepPlaylist(-1)) actions |= Previous;
+  if (canPlayPreviousTrack()) actions |= Previous;
   if (m_playlist.empty() ? canQueueNextTrack() : canStepPlaylist(1)) actions |= Next;
   return actions;
 }

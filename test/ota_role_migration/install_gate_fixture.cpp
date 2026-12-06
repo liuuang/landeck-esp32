@@ -14,6 +14,8 @@ using esp_err_t = int;
 using nvs_handle_t = unsigned;
 using std::min;
 #define portMUX_INITIALIZER_UNLOCKED 0
+void portENTER_CRITICAL(portMUX_TYPE*) {}
+void portEXIT_CRITICAL(portMUX_TYPE*) {}
 
 // Seed a verified candidate without starting the ESP network/flash worker.
 #define private public
@@ -148,10 +150,6 @@ bool prepareRole() {
 }
 }
 
-bool FirmwareUpdate::enabled() const { return m_enabled.load(); }
-bool FirmwareUpdate::busy() const { return m_busy.load(); }
-FirmwareUpdate::Status FirmwareUpdate::status() const { return m_status; }
-void FirmwareUpdate::publish(State state, const char*, uint8_t, const char*) { m_status.state = state; }
 void FirmwareUpdate::finishTrial(bool) { assert(false); }
 
 #define DLNA_OTA_NTP_SERVER "localhost"
@@ -262,6 +260,69 @@ void checkLocalUpload() {
   std::printf("PASS: local OTA SHA rejection before erasure, standby write, trial record, and reboot\n");
 }
 
+void checkImmediateInstall() {
+  using Job = FirmwareUpdate::Job;
+  using State = FirmwareUpdate::State;
+  constexpr char version[] = "1.0.1";
+  FirmwareUpdate update;
+  update.m_worker = &update;
+  update.m_configured = true;
+  update.m_storageOk = true;
+  update.m_prepareInstall = prepareRole;
+  std::memcpy(update.m_candidate.version, version, sizeof(version));
+  update.m_candidateReady.store(true);
+  update.publish(State::WaitingForIdle, "Verified", 0, version);
+  prepareCalls = notifications = 0;
+
+  auto tickAt = [&](uint32_t at, bool stopped, bool connected = true, bool healthy = true) {
+    nowMs = at;
+    update.tick(connected, stopped, healthy);
+  };
+  tickAt(10, false, false);
+  assert(!update.status().canInstallNow && !update.requestInstallNow(version));
+  tickAt(11, false, true, false);
+  assert(!update.status().canInstallNow && !update.requestInstallNow(version));
+  tickAt(12, false);
+  assert(update.status().canInstallNow && !update.enabled());
+  assert(!update.requestInstallNow("1.0.2") && update.m_job.load() == Job::None);
+  update.m_installRetryAt.store(20);
+  assert(!update.status().canInstallNow && !update.requestInstallNow(version));
+  tickAt(20, false);
+  update.m_job.store(Job::Check);
+  assert(!update.status().canInstallNow && !update.requestInstallNow(version));
+  update.m_job.store(Job::None);
+  uint8_t localUpload = 0;
+  update.m_localUpload.store(&localUpload);
+  assert(!update.status().canInstallNow && !update.requestInstallNow(version));
+  update.m_localUpload.store(nullptr);
+
+  assert(update.requestInstallNow(version));
+  assert(update.busy() && update.immediateInstallInProgress() && !update.requestInstallNow(version));
+  tickAt(20 + kMaintenanceLeadMs, false);
+  assert(update.busy() && !update.installAllowed() && prepareCalls == 0 && notifications == 0);
+  tickAt(20 + kImmediateStopTimeoutMs, false);
+  assert(!update.busy() && !update.immediateInstallInProgress() && update.m_job.load() == Job::None);
+  assert(prepareCalls == 0 && notifications == 0);
+
+  assert(update.requestInstallNow(version));
+  tickAt(nowMs + 1, true, false);
+  assert(!update.busy() && !update.immediateInstallInProgress() && notifications == 0);
+  tickAt(nowMs + 1, true);
+
+  assert(update.requestInstallNow(version));
+  tickAt(nowMs + kMaintenanceLeadMs - 1, true);
+  assert(update.busy() && !update.m_idleReady.load() && notifications == 0);
+  tickAt(nowMs + 1, true);
+  assert(update.m_job.load() == Job::Install && update.installAllowed() && !update.m_idleReady.load());
+  assert(prepareCalls == 1 && notifications == 1);
+  tickAt(nowMs + 1, false);
+  assert(!update.installAllowed());
+  update.installRelease();
+  assert(!update.busy() && !update.immediateInstallInProgress() && update.status().state == State::Error);
+  assert(!update.requestInstallNow(version));
+  std::puts("PASS: Immediate OTA guards, maintenance lead, silence and role persistence without 30-second idle");
+}
+
 int main() {
   assert(settings.begin() && settings.role() == ExpectedRole);
   FirmwareUpdate update;
@@ -309,4 +370,5 @@ int main() {
   std::printf("PASS: OTA gate (default role %d), write failure, backoff and install notification\n",
               static_cast<int>(ExpectedRole));
   checkLocalUpload();
+  checkImmediateInstall();
 }

@@ -3160,6 +3160,7 @@ void Audio::processWebFile() {
     static uint32_t byteCounter;                                // count received data
     static uint32_t chunkSize;                                  // chunkcount read from stream
     static size_t   audioDataCount;                             // counts the decoded audiodata only
+    static uint8_t decodeTicks;
 
     // first call, set some values to default - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(m_f_firstCall) { // runs only ont time per connection, prepare for start
@@ -3169,6 +3170,7 @@ void Audio::processWebFile() {
         byteCounter = 0;
         chunkSize = 0;
         audioDataCount = 0;
+        decodeTicks = 0;
     }
 
     if(!m_contentlength && !m_f_tts) {log_e("webfile without contentlength!"); stopSong(); return;} // guard
@@ -3261,10 +3263,11 @@ void Audio::processWebFile() {
 
     // play audio data - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
     if(f_stream){
-        static uint8_t cnt = 0;
-        const uint8_t compression = m_codec == CODEC_FLAC ? 2 : 6;
-        cnt++;
-        if(cnt == compression){playAudioData(); cnt = 0;}
+        const uint8_t decodeInterval = m_codec == CODEC_FLAC ? 2 : 6;
+        if(++decodeTicks >= decodeInterval){
+            decodeTicks = 0;
+            playAudioData();
+        }
     }
     return;
 }

@@ -39,8 +39,99 @@ constexpr char SaverImportPath[] = "/display/saver-import";
 constexpr char SaverImportRowPath[] = "/display/saver-import/row";
 constexpr char SaverContentType[] = "application/x-lan-deck-oled";
 constexpr char FirmwareUploadPath[] = "/update/upload";
+constexpr char FirmwareInstallPath[] = "/update/install";
 constexpr char FirmwareUploadContentType[] = "application/octet-stream";
 constexpr char FirmwareUploadIncomplete[] = "没有收到完整的固件更新文件。";
+
+const char FirmwareUpdateScript[] PROGMEM = R"OTAUI(
+(() => {
+  const panel = document.getElementById('firmware-update-panel');
+  const feedback = document.getElementById('firmware-install-feedback');
+  const connection = document.getElementById('firmware-update-connection');
+  if (!panel || !window.fetch || !window.AbortController) return;
+  let submitting = false;
+  let refreshing = false;
+  let revision = 0;
+
+  async function request(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const response = await fetch(url, {...options, cache: 'no-store', signal: controller.signal});
+      const type = response.headers.get('Content-Type') || '';
+      return {response, type, body: await response.text()};
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function refresh() {
+    if (document.hidden || submitting || refreshing) return;
+    const requestedRevision = revision;
+    refreshing = true;
+    try {
+      const {response, type, body} = await request('/update/status');
+      if (requestedRevision !== revision) return;
+      if (!response.ok || response.redirected || !type.startsWith('text/html')) throw new Error();
+      const next = new DOMParser().parseFromString(body, 'text/html').getElementById('firmware-update-state');
+      if (!next) throw new Error();
+      const current = document.getElementById('firmware-update-state');
+      if (current.outerHTML !== next.outerHTML) {
+        const focused = current.contains(document.activeElement);
+        current.replaceWith(next);
+        if (focused) (next.querySelector('button') || panel.querySelector('h2')).focus();
+      }
+      connection.hidden = true;
+    } catch {
+      if (requestedRevision === revision) connection.hidden = false;
+    } finally {
+      refreshing = false;
+      if (!submitting && requestedRevision !== revision) refresh();
+    }
+  }
+
+  panel.addEventListener('submit', async event => {
+    const form = event.target;
+    if (form.id !== 'firmware-install-now') return;
+    event.preventDefault();
+    const button = form.querySelector('button');
+    if (submitting || button.getAttribute('aria-disabled') === 'true') return;
+    const version = form.elements.namedItem('version').value;
+    const body = new URLSearchParams({version, inline: '1'});
+    submitting = true;
+    ++revision;
+    button.setAttribute('aria-disabled', 'true');
+    feedback.hidden = false;
+    feedback.className = 'status-pending';
+    feedback.textContent = '正在请求更新…';
+    let accepted = false;
+    try {
+      const reply = await request(form.action, {method: 'POST', body});
+      accepted = reply.response.status === 202;
+      const plain = reply.type.startsWith('text/plain');
+      feedback.className = accepted ? 'status-pending' : 'status-error';
+      if (reply.response.redirected && new URL(reply.response.url).pathname === '/login') {
+        feedback.textContent = '网页登录已过期，请登录设备后再试。';
+      } else {
+        feedback.textContent = plain && reply.body ? reply.body :
+          accepted ? '已安排更新。设备会停止播放并在安装后重启。' :
+          '当前无法开始更新，请查看状态后重试。';
+      }
+    } catch {
+      feedback.className = 'status-error';
+      feedback.textContent = '暂未确认更新请求，请查看状态后再试。';
+    } finally {
+      submitting = false;
+      if (!accepted) button.removeAttribute('aria-disabled');
+      refresh();
+    }
+  });
+
+  setInterval(refresh, 3000);
+  document.addEventListener('visibilitychange', refresh);
+})();
+)OTAUI";
+
 
 const char* wifiScanFeedback(const WifiMgr& wifi) {
   using Scan = WifiMgr::ScanState;
@@ -91,7 +182,8 @@ const char* nextPage(const String& next) {
   if (next == "/security") return "/security";
   if (next == "/tuning" || next.startsWith("/tuning/")) return "/tuning";
   if (next == "/display" || next.startsWith("/display/")) return "/display";
-  if (next == "/update" || next == "/update/check" || next == FirmwareUploadPath) return "/update";
+  if (next == "/update" || next == "/update/check" || next == "/update/status" ||
+      next == FirmwareUploadPath || next == FirmwareInstallPath) return "/update";
   if (next == "/radio" || next.startsWith("/radio/")) return "/radio";
   if (next == "/diagnostics") return "/diagnostics";
   return "/settings";
@@ -437,6 +529,13 @@ void DeviceWeb::begin() {
   m_web.on("/update", HTTP_GET, [this]() { updatePage(); });
   m_web.on("/update", HTTP_POST, [this]() { updateAction(false); });
   m_web.on("/update/check", HTTP_POST, [this]() { updateAction(true); });
+  m_web.on("/update/status", HTTP_GET, [this]() { updateStatus(); });
+  m_web.on(FirmwareInstallPath, HTTP_POST, [this]() { updateInstallNow(); });
+  m_web.on("/assets/firmware-update.js", HTTP_GET, [this]() {
+    if (!authorize(false)) return;
+    noCache();
+    m_web.send_P(200, PSTR("application/javascript; charset=utf-8"), FirmwareUpdateScript);
+  });
   m_web.on("/assets/firmware-upload.js", HTTP_GET, [this]() {
     if (!authorize(false)) return;
     noCache();
@@ -1415,19 +1514,11 @@ void DeviceWeb::displayActionResult(int status, const char* message, const char*
   }
 }
 
-void DeviceWeb::updatePage() {
-  if (!authorize(false)) return;
+namespace {
+void appendUpdateStatus(String& body, const FirmwareUpdate::Status& status, bool canInstallNow) {
   using Channel = FirmwareUpdate::Channel;
   using State = FirmwareUpdate::State;
-  const auto status = m_update.status();
-  const bool localUploadAvailable = m_update.localUploadAvailable();
-  const bool localUploadBusy = m_update.localUploadBusy();
-  const bool wait = status.state == State::Checking || status.state == State::WaitingForIdle ||
-                    status.state == State::Downloading || status.state == State::Rebooting ||
-                    status.state == State::VerifyingBoot;
-  // Preserve files chosen while a network check is waiting for time or playback to stop.
-  const bool refresh = wait && (!localUploadAvailable || localUploadBusy);
-  String body = F("<section><h2>更新状态</h2><p><strong>");
+  body += F("<div id='firmware-update-state'><p><strong>");
   body += status.channel == Channel::Development && status.state == State::Disabled
             ? "联网更新已禁用" : updateText(status.state);
   body += F("</strong></p><dl class='facts'><dt>当前版本</dt><dd>");
@@ -1449,7 +1540,7 @@ void DeviceWeb::updatePage() {
   }
   body += F("</dl>");
   if (status.state == State::Downloading || status.state == State::Rebooting) {
-    body += F("<progress max='100' value='");
+    body += F("<progress aria-label='更新进度' max='100' value='");
     body += String(status.progress);
     body += F("'></progress><p>");
     body += String(status.progress);
@@ -1460,8 +1551,44 @@ void DeviceWeb::updatePage() {
     body += escapeHtml(status.detail);
     body += F("</p>");
   }
+  if (canInstallNow) {
+    body += F("<form id='firmware-install-now' method='post' action='/update/install' "
+              "aria-describedby='firmware-install-impact'><input type='hidden' name='version' value='");
+    body += escapeHtml(status.availableVersion);
+    body += F("'><p id='firmware-install-impact'>点击后会停止当前播放，安装完成后设备将自动重启。"
+              "请保持供电。</p><button type='submit'>立即更新</button></form>");
+  }
+  body += F("</div>");
+}
+}
+
+void DeviceWeb::updateStatus() {
+  if (!authorize(false)) return;
+  const auto status = m_update.status();
+  String body;
+  appendUpdateStatus(body, status, status.canInstallNow && m_wifi.stationReady() && !m_update.localUploadBusy());
+  noCache();
+  m_web.send(200, "text/html; charset=utf-8", body);
+}
+
+void DeviceWeb::updatePage() {
+  if (!authorize(false)) return;
+  using State = FirmwareUpdate::State;
+  const auto status = m_update.status();
+  const bool localUploadAvailable = m_update.localUploadAvailable();
+  const bool localUploadBusy = m_update.localUploadBusy();
+  const bool wait = status.state == State::Checking || status.state == State::WaitingForIdle ||
+                    status.state == State::Downloading || status.state == State::Rebooting ||
+                    status.state == State::VerifyingBoot;
+  // Preserve chosen files while the page refreshes the update status.
+  const bool refresh = wait && (!localUploadAvailable || localUploadBusy);
+  String body = F("<section id='firmware-update-panel'><h2 tabindex='-1'>更新状态</h2>");
+  appendUpdateStatus(body, status, status.canInstallNow && m_wifi.stationReady() && !localUploadBusy);
+  body += F("<p id='firmware-install-feedback' role='status' hidden></p>"
+            "<p id='firmware-update-connection' class='status-pending' role='status' hidden>"
+            "暂时连不上设备，正在重试。</p>");
   if (wait && !refresh) body += F("<a href='/update'>重新查看状态</a>");
-  body += F("</section>");
+  body += F("</section><script defer src='/assets/firmware-update.js'></script>");
   if (status.available) {
     body += F("<section><h2>更新设置</h2><p class='muted'>"
             "设备通过网络检查签名版本，并在停止播放时安装。更新过程中请保持供电。</p>"
@@ -1528,6 +1655,26 @@ int DeviceWeb::firmwareUploadAccess(const char*& message) {
     return 503;
   }
   return 0;
+}
+
+void DeviceWeb::updateInstallNow() {
+  if (!authorize(true)) return;
+  const bool inlineReply = m_web.arg("inline") == "1";
+  const String version = m_web.arg("version");
+  const bool accepted = m_wifi.stationReady() && m_update.requestInstallNow(version.c_str());
+  constexpr char Pending[] = "已安排更新。设备会停止播放，并在安装完成后自动重启。";
+  constexpr char Unavailable[] = "当前版本已变更，或设备正在处理其他操作。请查看更新状态后重试。";
+  if (inlineReply) {
+    noCache();
+    m_web.send(accepted ? 202 : 409, "text/plain; charset=utf-8", accepted ? Pending : Unavailable);
+  } else if (accepted) {
+    String body = F("<section><p>");
+    body += Pending;
+    body += F("</p><a href='/update'>查看状态</a></section>");
+    sendPage("已安排固件更新", body, false, 202, "/update");
+  } else {
+    notice(409, "暂无法立即更新", Unavailable, "/update");
+  }
 }
 
 void DeviceWeb::updateAction(bool manual) {

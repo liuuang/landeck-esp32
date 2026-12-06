@@ -8,6 +8,8 @@
 bool Settings::validDisplay(const DisplaySettings&) { return true; }
 
 namespace {
+constexpr int PreviousPin = 15;
+constexpr int NextPin = 16;
 constexpr int PlayPin = 17;
 constexpr uint32_t DebounceMs = 25;
 using Action = ControlPanel::Action;
@@ -268,6 +270,21 @@ void unavailableRadio() {
   require(f.control.events.size() == 1, "unsupported radio mode altered click dispatch");
 }
 
+void unavailableTrackNavigation() {
+  for (bool radio : {false, true}) {
+    for (int pin : {PreviousPin, NextPin}) {
+      PanelFixture f(radio);
+      f.control.canGoPrevious = pin != PreviousPin;
+      f.control.canGoNext = pin != NextPin;
+      panelPins[pin] = true;
+      f.tick(100);
+      f.tick(100 + DebounceMs);
+      const char* expected = radio ? "Cannot change station" : "Change track on phone";
+      require(f.shows(expected), "missing navigation feedback");
+    }
+  }
+}
+
 void saverWake() {
   PanelFixture f;
   f.tick(30000);
@@ -300,6 +317,7 @@ int main() {
     {"empty station catalogue", noStation},
     {"empty cast selection", noCastTrack},
     {"radio unavailable", unavailableRadio},
+    {"previous and next unavailable", unavailableTrackNavigation},
     {"screen saver wake", saverWake},
   };
   int failures = 0;

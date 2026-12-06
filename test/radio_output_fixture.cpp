@@ -19,6 +19,41 @@ size_t eofCallbacks = 0;
 bool injectDmaFault = true;
 constexpr std::array<size_t, 5> acceptedBytes{0, 0, 8, 0, 24};
 
+void testDeferredOpenAndLiveHandoff() {
+  clockMs = 100;
+  SourceURL source(1, 2, -1, true);
+  source.setOpenDeferred(true);
+  assert(source.play("http://fixture.test/live"));
+  const uint32_t live = source.generation();
+  assert(source.connectionPending() && source.positionSec() == 0);
+  source.service(true);
+  assert(!Audio::current->running && source.connectionPending());
+  source.setOpenDeferred(false);
+  source.service(true);
+  assert(Audio::current->running && Audio::current->autoReconnect);
+
+  source.manageCurrentLive(live - 1);
+  source.service(true);
+  assert(Audio::current->running && Audio::current->autoReconnect);
+  source.manageCurrentLive(live);
+  source.service(true);
+  assert(Audio::current->running && !Audio::current->autoReconnect && source.generation() == live);
+
+  source.setOpenDeferred(true);
+  assert(source.play("http://fixture.test/next.mp3"));
+  source.stop();
+  source.service(true);
+  assert(!Audio::current->running && !source.isRunning());
+  source.setOpenDeferred(false);
+  source.service(true);
+  assert(!Audio::current->running);
+
+  Audio::current->kind = Audio::StreamKind::Finite;
+  assert(source.play("http://fixture.test/new.mp3"));
+  source.service(true);
+  assert(Audio::current->running && Audio::current->autoReconnect && source.generation() != live);
+}
+
 void testRadioOutput(EndCondition end) {
   clockMs = 100;
   writes = eofCallbacks = 0;
@@ -192,6 +227,7 @@ int i2s_write(i2s_port_t port, const void* source, size_t size, size_t* written,
 }
 
 int main() {
+  testDeferredOpenAndLiveHandoff();
   for (const auto end : {EndCondition::LiveClose, EndCondition::ManagedEof,
                          EndCondition::FiniteEof, EndCondition::Offline}) testRadioOutput(end);
   testShortUnderrun();

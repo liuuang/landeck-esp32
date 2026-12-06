@@ -55,6 +55,7 @@ def main():
     control = (args.firmware_root or suite.parent).resolve() / "lib" / "control"
     source = (control / "control.cpp").read_text(encoding="utf-8")
     radio = (control / "radio_playback.cpp").read_text(encoding="utf-8")
+    direct = (control / "direct_stream.cpp").read_text(encoding="utf-8")
     playlist = (control / "music_playlist.cpp").read_text(encoding="utf-8")
     # Use the production control loop, track transitions, and discovery/event formatting.
     sections = (
@@ -62,6 +63,7 @@ def main():
         ("const char g_descTmpl[]", "void ControlPanel::attachDeviceRole("),
         ("void ControlPanel::queueSsdpBurst()", "// ============ 统一"),
         ("bool ControlPanel::startTrack(", "bool ControlPanel::panelToggle()"),
+        ("bool ControlPanel::panelNext()", "const char* ControlPanel::panelStateLabel()"),
         ("const char* ControlPanel::panelStateLabel()", "bool ControlPanel::idleForUpdate()"),
         ("bool ControlPanel::panelPlaybackRecovering()", "// ============ 媒体控制共用入口"),
         ("void ControlPanel::resumePlayback()", "// ============ 音量 / 静音"),
@@ -79,7 +81,12 @@ def main():
     methods.extend((radio[radio.index("namespace {"):radio.index("void ControlPanel::attachRadio(")],
                     radio[radio.index("bool ControlPanel::panelRadioAvailable()"):
                           radio.index("RadioCatalog::Result ControlPanel::removeRadioStations(")],
-                    radio[radio.index("void ControlPanel::requestRadioPlayback()"):]))
+                    radio[radio.index("bool ControlPanel::stepRadioStation("):]))
+    if "void ControlPanel::tickLiveRadioCast(" in direct:
+        methods.extend((direct[direct.index("namespace {"):direct.index("bool ControlPanel::beginDirectUrl(")],
+                        direct[direct.index("RadioCatalog::Result ControlPanel::storePlayingStation("):
+                               direct.index("bool ControlPanel::saveDirectStation(")],
+                        direct[direct.index("void ControlPanel::tickLiveRadioCast("):]))
 
     with tempfile.TemporaryDirectory(prefix="landeck-dlna-") as directory:
         work = Path(directory)

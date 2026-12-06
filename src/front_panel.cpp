@@ -457,15 +457,10 @@ void FrontPanel::press(Key key, ControlPanel* control, uint32_t now) {
       }
       return;
     case Next:
-      if (!control->panelNext()) {
-        showFeedback(control->panelRadioMode() ? local("Cannot change station", "暂无法切台")
-                                              : local("No queued next", "没有下一曲"), now);
-      }
-      break;
     case Previous:
-      if (!control->panelPrevious()) {
+      if (!(key == Next ? control->panelNext() : control->panelPrevious())) {
         showFeedback(control->panelRadioMode() ? local("Cannot change station", "暂无法切台")
-                                              : local("No previous track", "没有上一曲"), now);
+                                              : local("Change track on phone", "请在手机上切歌"), now);
       }
       break;
     case Play:

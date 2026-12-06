@@ -12,6 +12,45 @@ constexpr uint32_t RadioStableMs = 30000;
 constexpr uint32_t RadioRecoveryPcmGapMs = 2500;
 constexpr uint32_t RadioRetryDelaysMs[] = {300, 1500, 4000};
 constexpr size_t MaxRadioRetries = sizeof(RadioRetryDelaysMs) / sizeof(RadioRetryDelaysMs[0]);
+
+String somaFmChannel(const String& url) {
+  const unsigned authority = url.startsWith("https://") ? 8 : 7;
+  const int slash = url.indexOf('/', authority);
+  if (slash < 0) return {};
+  const String host = url.substring(authority, slash);
+  String mount = url.substring(slash + 1);
+  if (host.equalsIgnoreCase("somafm.com")) {
+    // Published PLS/M3U URLs list alternate servers for one station.
+    const bool m3u = mount.startsWith("m3u/");
+    const int extension = mount.lastIndexOf('.');
+    if (extension < 0 || mount.substring(extension) != (m3u ? ".m3u" : ".pls")) return {};
+    mount = mount.substring(m3u ? 4 : 0, extension);
+  } else {
+    const int domain = host.indexOf('.');
+    if (domain < 3 || !host.substring(0, 3).equalsIgnoreCase("ice") ||
+        !host.substring(domain).equalsIgnoreCase(".somafm.com")) return {};
+    for (int i = 3; i < domain; ++i) {
+      if (host[i] < '0' || host[i] > '9') return {};
+    }
+    const int dash = mount.indexOf('-');
+    if (dash >= 0) {
+      const int codec = mount.indexOf('-', dash + 1);
+      if (codec <= dash + 1) return {};
+      const String format = mount.substring(codec + 1);
+      if (format != "mp3" && format != "aac") return {};
+      for (int i = dash + 1; i < codec; ++i) {
+        if (mount[i] < '0' || mount[i] > '9') return {};
+      }
+      mount.remove(dash);
+    }
+  }
+  if (mount.isEmpty() || mount.length() + sizeof("SomaFM · ") - 1 > RadioCatalog::MaxNameBytes) return {};
+  for (unsigned i = 0; i < mount.length(); ++i) {
+    const char c = mount[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) return {};
+  }
+  return mount;
+}
 }
 
 void ControlPanel::attachRadio(RadioCatalog& radio, bool allowBootAutoPlay) {
@@ -40,6 +79,8 @@ bool ControlPanel::panelSetRadioMode(bool radio) {
   if (radio) {
     requestRadioPlayback();
   } else {
+    clearRadioReturn();
+    m_radioCastOwner = IPAddress();
     m_radioSelected = false;
     m_radioStartPending = false;
     resetRadioRecovery();
@@ -52,6 +93,29 @@ bool ControlPanel::panelSelectRadio(const String& id) {
   if (id.isEmpty() || !panelRadioHasStations() || playbackBlocked() ||
       !m_radio->setSelection(true, id)) return false;
   requestRadioPlayback();
+  return true;
+}
+
+bool ControlPanel::startSomaFmCast(const String& url, const IPAddress& controller) {
+  if (!m_radio || controller == IPAddress() || !RadioCatalog::validUrl(url)) return false;
+  const String channel = somaFmChannel(url);
+  if (channel.isEmpty()) return false;
+  if (hasRadioCast() && url == m_lastURI && (m_radioStartPending || !m_userStopped)) {
+    m_radioCastOwner = controller;
+    return true;
+  }
+  RadioCatalog::Station station;
+  station.name = String("SomaFM · ") + channel;
+  station.url = url;
+  if (m_radio->selectOrAdd(station) != RadioCatalog::Result::Ok) {
+    LOGW("[RADIO] Could not save SomaFM station, keeping phone cast");
+    return false;
+  }
+  requestRadioPlayback();
+  clearPlaylist();
+  m_radioCastOwner = controller;
+  m_lastURI = url;
+  sendEventLastChange("TRANSITIONING");
   return true;
 }
 
@@ -75,12 +139,13 @@ bool ControlPanel::stepRadioStation(int direction) {
 
 void ControlPanel::requestRadioPlayback() {
   cancelPlaylistFetch();
+  m_radioCastOwner = IPAddress();
   const bool releasePhone = !m_radioSelected && m_origin != PlaybackOrigin::Radio && !m_lastURI.isEmpty();
   if (!m_lastURI.isEmpty() && !m_userStopped) stopPlayback();
   else resetRadioRecovery();
   m_nextURI = "";
   m_pendingNext = "";
-  m_castRadioPending = false;
+  clearRadioReturn();
   m_radioSelected = true;
   m_radioStartPending = panelRadioHasStations();
   if (releasePhone) sendEventLastChange("NO_MEDIA_PRESENT");
@@ -157,13 +222,17 @@ bool ControlPanel::radioOutputDraining(uint32_t now, bool terminal) {
 
 void ControlPanel::tickRadio() {
   const uint32_t now = millis();
+  tickLiveRadioCast();
   if (m_castRadioPending) {
     const uint32_t waitMs = m_set ? uint32_t(m_set->castRadioDelaySeconds()) * 1000 : 0;
     if (!waitMs || !panelRadioHasStations()) {
-      m_castRadioPending = false;
+      clearRadioReturn();
     } else if (now - m_phoneEndedAt >= waitMs) {
-      m_castRadioPending = false;
-      panelSetRadioMode(true);
+      RadioCatalog::Station station;
+      const int index = m_radio->indexOf(m_returnRadioId);
+      const bool canRestore = index >= 0 && m_radio->station(index, station) && station.url == m_returnRadioUrl;
+      clearRadioReturn();
+      if (canRestore) panelSelectRadio(station.id);
     }
   }
   if (!m_radioSelected || !panelRadioHasStations()) return;

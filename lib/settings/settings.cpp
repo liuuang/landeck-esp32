@@ -76,7 +76,7 @@ bool Settings::load() {
   if (ok) std::memset(m_s.reservedLegacySource, 0, sizeof(m_s.reservedLegacySource));
   const uint8_t storedRole = p.getUChar(kRoleKey, static_cast<uint8_t>(kDefaultRole));
   if (storedRole <= static_cast<uint8_t>(DeviceRole::Slave)) m_role = static_cast<DeviceRole>(storedRole);
-  const uint16_t storedDelay = p.getUShort(kCastRadioDelayKey, 0);
+  const uint16_t storedDelay = p.getUShort(kCastRadioDelayKey, CastRadioDelayDefaultSeconds);
   if (storedDelay <= CastRadioDelayMaxSeconds) m_castRadioDelaySeconds = storedDelay;
   // v1 沿用原有屏保时间，语言采用默认值。
   uint8_t display[kDisplayV2Size];
@@ -153,7 +153,7 @@ bool Settings::saveAudio(uint8_t volume, const TuningParameters& value, uint16_t
 
 bool Settings::begin() {
   m_role = kDefaultRole;
-  m_castRadioDelaySeconds = 0;
+  m_castRadioDelaySeconds = CastRadioDelayDefaultSeconds;
   bool loaded = load();
   m_firstBoot = !loaded;
   if (!loaded) {
@@ -257,7 +257,7 @@ bool Settings::factoryReset() {
   m_s = AppSettings();
   m_display = DisplaySettings();
   m_role = kDefaultRole;
-  if (ok) m_castRadioDelaySeconds = 0;
+  if (ok) m_castRadioDelaySeconds = CastRadioDelayDefaultSeconds;
   peakHz = 1000; peakQ100 = 100; peakDb = 0;
   LOGW("[设置] 已恢复出厂参数（factory reset）\n");
   return ok;

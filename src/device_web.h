@@ -92,6 +92,8 @@ private:
   bool canAcceptSaverUpload();
   void importSaver(const uint8_t* payload, size_t size, int failure, bool returnRow);
   void updatePage();
+  void updateStatus();
+  void updateInstallNow();
   void updateAction(bool manual);
   int firmwareUploadAccess(const char*& message);
 };

@@ -217,7 +217,8 @@ void SourceURL::service(bool decodeAllowed) {
   Command command;
   portENTER_CRITICAL(&m_stateMux);
   const bool closeTransport = m_suspendRequested.exchange(false);
-  if (!networkSuspended() || m_pending.action == Action::Stop) command.action = m_pending.action;
+  const bool holdOpen = m_pending.action == Action::Play && m_openDeferred.load();
+  if ((!networkSuspended() && !holdOpen) || m_pending.action == Action::Stop) command.action = m_pending.action;
   if (command.action != Action::None) {
     command.generation = m_pending.generation;
     command.target = m_pending.target;
@@ -244,6 +245,10 @@ void SourceURL::service(bool decodeAllowed) {
   if (!acceptsDecoderPCM()) return;
 
   const uint32_t current = m_decoderGeneration;
+  if (!m_managedLive && m_manageLiveGeneration.load() == current) {
+    m_managedLive = true;
+    m_audio.setStreamAutoReconnect(false);
+  }
   const bool paused = userPaused();
   if (!paused && m_libPaused) {
     m_audio.pauseResume();

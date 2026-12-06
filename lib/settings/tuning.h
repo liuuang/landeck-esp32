@@ -6,7 +6,7 @@ constexpr uint8_t DefaultVolumePct = 30;
 
 namespace PlaybackBuffer {
 constexpr uint16_t DefaultTargetMs = 1500;
-constexpr uint16_t DefaultStartMs = 350;
+constexpr uint16_t DefaultStartMs = 300;
 }
 
 namespace TuningLimits {

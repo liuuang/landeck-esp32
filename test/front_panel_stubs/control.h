@@ -16,6 +16,8 @@ public:
   bool hasStations = true;
   bool hasPhoneTrack = true;
   bool playing = true;
+  bool canGoNext = true;
+  bool canGoPrevious = true;
   std::vector<Event> events;
 
   bool panelRadioMode() const { return radio; }
@@ -38,8 +40,8 @@ public:
     playing = false;
     return true;
   }
-  bool panelNext() { return true; }
-  bool panelPrevious() { return true; }
+  bool panelNext() { return canGoNext; }
+  bool panelPrevious() { return canGoPrevious; }
   bool panelVolume(int) { return true; }
   int panelVolumePct() const { return 30; }
   bool panelMuted() const { return false; }

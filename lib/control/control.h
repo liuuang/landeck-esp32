@@ -130,9 +130,11 @@ private:
   static constexpr size_t RetiredCastPeerCount = 3;
   IPAddress m_castOwner;
   IPAddress m_previousCastOwner;
+  IPAddress m_radioCastOwner;
   RetiredCastPeer m_retiredCastPeers[RetiredCastPeerCount]{};
   RadioCatalog* m_radio = nullptr;
   uint32_t m_directSession = 0;
+  uint32_t m_liveCastCheckedGeneration = 0;
   DirectStationSave m_directSave = DirectStationSave::Pending;
   bool m_radioSelected = false;
   bool m_radioStartPending = false;
@@ -140,6 +142,8 @@ private:
   bool m_radioFailed = false;
   bool m_radioRetryPending = false;
   bool m_castRadioPending = false;
+  String m_returnRadioId;
+  String m_returnRadioUrl;
   uint8_t m_radioRetryCount = 0;
   uint32_t m_radioRetryAt = 0;
   uint32_t m_radioPcmDeadline = 0;
@@ -265,14 +269,18 @@ private:
   const char* directStationState() const;
   uint32_t directStationSession() const;
   bool saveDirectStation(uint32_t expectedSession, String& error);
-  RadioCatalog::Result storeDirectStation();
+  RadioCatalog::Result storePlayingStation(bool select);
   void tickDirectStation();
+  void tickLiveRadioCast();
   static String jsonEscape(const String& value);
   bool panelPlay();
   bool panelPause();
   void registerRadioRoutes();
   RadioCatalog::Result removeRadioStations(const String* ids, size_t count);
   void requestRadioPlayback();
+  void clearRadioReturn();
+  bool startSomaFmCast(const String& url, const IPAddress& controller);
+  bool hasRadioCast() const { return m_radioSelected && m_radioCastOwner != IPAddress(); }
   void resetRadioRecovery();
   bool radioOutputDraining(uint32_t now, bool terminal);
   void retryRadio(uint32_t now, const char* reason);
@@ -334,6 +342,7 @@ private:
   const char* avtTransportStatus() const;
   bool queueNextTrack(bool manual = false);    // 手动切歌也能从暂停状态进入下一首
   bool startQueuedNextTrack();
+  bool canPlayPreviousTrack() const;
   bool playPreviousTrack();
   bool canQueueNextTrack() const;
   void setNextTrackUri(const String& url);

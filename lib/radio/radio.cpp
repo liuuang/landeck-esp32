@@ -91,6 +91,12 @@ void writeId(uint8_t* bytes, uint32_t id) {
   for (unsigned i = 0; i < 4; ++i) bytes[i] = uint8_t(id >> (8 * i));
 }
 
+void writeSelection(uint8_t* data, bool enabled, uint32_t id) {
+  data[1] = enabled;
+  data[3] = 1;
+  writeId(data + SelectedOffset, id);
+}
+
 bool parseId(const String& text, uint32_t& id) {
   if (text.isEmpty() || text.length() > 10 || text[0] == '0') return false;
   id = 0;
@@ -235,14 +241,6 @@ const Preset* presetById(uint32_t id) {
   return nullptr;
 }
 
-bool presetUrl(uint16_t suppressed, Text url, uint32_t exceptId) {
-  for (const Preset& preset : Presets) {
-    if (preset.id != exceptId && !(suppressed & presetBit(preset)) &&
-        matches(url, preset.url, std::strlen(preset.url))) return true;
-  }
-  return false;
-}
-
 size_t findRecord(const uint8_t* data, size_t size, size_t offset, uint32_t id, Record& row) {
   while (readRecord(data, size, offset, row)) {
     if (row.id == id) return offset;
@@ -251,16 +249,20 @@ size_t findRecord(const uint8_t* data, size_t size, size_t offset, uint32_t id, 
   return size;
 }
 
-bool listedUrl(const uint8_t* data, size_t size, size_t offset, Text url, uint32_t exceptId = 0) {
+uint32_t listedStationId(const uint8_t* data, size_t size, size_t offset, Text url, uint32_t exceptId = 0) {
   // The stored override replaces the preset URL, even if this is the row being edited.
   uint16_t hidden = suppressedMask(data);
   Record row{};
   while (readRecord(data, size, offset, row)) {
-    if (row.id != exceptId && matches(url, row.url, row.urlLength)) return true;
+    if (row.id != exceptId && matches(url, row.url, row.urlLength)) return row.id;
     if (const Preset* preset = presetById(row.id)) hidden |= presetBit(*preset);
     offset = row.next;
   }
-  return presetUrl(hidden, url, exceptId);
+  for (const Preset& preset : Presets) {
+    if (preset.id != exceptId && !(hidden & presetBit(preset)) &&
+        matches(url, preset.url, std::strlen(preset.url))) return preset.id;
+  }
+  return 0;
 }
 
 bool recordMatches(const uint8_t* data, size_t size, size_t offset, uint32_t id,
@@ -451,19 +453,31 @@ bool RadioCatalog::setSelection(bool enabled, const String& id) {
   if (!requested.isEmpty() && (!parseId(requested, selection) || indexOf(requested) < 0)) {
     return false;
   }
+  return saveSelection(enabled, selection);
+}
+
+bool RadioCatalog::saveSelection(bool enabled, uint32_t selection) {
   if (hasSavedMode() && radioMode() == enabled && readId(m_blob + SelectedOffset) == selection) {
     return true;
   }
   std::unique_ptr<uint8_t[]> draft(new (std::nothrow) uint8_t[m_size]);
   if (!draft) return false;
   std::memcpy(draft.get(), m_blob, m_size);
-  draft[1] = enabled;
-  draft[3] = 1;
-  writeId(draft.get() + SelectedOffset, selection);
+  writeSelection(draft.get(), enabled, selection);
   return commit(draft.get(), m_size);
 }
 
+RadioCatalog::Result RadioCatalog::selectOrAdd(const Station& station) {
+  const uint32_t existing = listedStationId(m_blob, m_size, HeaderBytes, trimmed(station.url));
+  if (existing) return saveSelection(true, existing) ? Result::Ok : Result::StorageError;
+  return addStations(&station, 1, true);
+}
+
 RadioCatalog::Result RadioCatalog::add(const Station* stations, size_t count) {
+  return addStations(stations, count, false);
+}
+
+RadioCatalog::Result RadioCatalog::addStations(const Station* stations, size_t count, bool selectFirst) {
   if (!stations || !count) return Result::Invalid;
   if (count > MaxCustom - m_blob[CountOffset]) return Result::Full;
   if (!m_storageHealthy) return Result::StorageError;
@@ -480,7 +494,7 @@ RadioCatalog::Result RadioCatalog::add(const Station* stations, size_t count) {
     const Text name = trimmed(stations[i].name);
     const Text url = trimmed(stations[i].url);
     if (!validName(name.bytes, name.size) || !validUrlBytes(url.bytes, url.size)) return Result::Invalid;
-    if (listedUrl(m_blob, m_size, HeaderBytes, url) ||
+    if (listedStationId(m_blob, m_size, HeaderBytes, url) ||
         recordMatches(draft.get(), size, customEnd, nextId, url.bytes, url.size)) {
       return Result::Duplicate;
     }
@@ -492,7 +506,8 @@ RadioCatalog::Result RadioCatalog::add(const Station* stations, size_t count) {
   std::memcpy(draft.get() + size, m_blob + customEnd, overrideBytes);
   draft[CountOffset] = uint8_t(draft[CountOffset] + count);
   writeId(draft.get() + NextIdOffset, nextId);
-  if (m_selectedId.isEmpty()) writeId(draft.get() + SelectedOffset, firstAdded);
+  if (selectFirst) writeSelection(draft.get(), true, firstAdded);
+  else if (m_selectedId.isEmpty()) writeId(draft.get() + SelectedOffset, firstAdded);
   return commit(draft.get(), size + overrideBytes) ? Result::Ok : Result::StorageError;
 }
 
@@ -515,7 +530,7 @@ RadioCatalog::Result RadioCatalog::edit(const String& id, const Station& replace
                         matches(url, preset->url, std::strlen(preset->url));
   if ((!stored && defaults) || (stored && !defaults && matches(name, old.name, old.nameLength) &&
                                 matches(url, old.url, old.urlLength))) return Result::Ok;
-  if (listedUrl(m_blob, m_size, HeaderBytes, url, numericId)) return Result::Duplicate;
+  if (listedStationId(m_blob, m_size, HeaderBytes, url, numericId)) return Result::Duplicate;
   if (!m_storageHealthy) return Result::StorageError;
 
   const size_t suffix = stored ? old.next : offset;
@@ -534,7 +549,7 @@ RadioCatalog::Result RadioCatalog::edit(const String& id, const Station& replace
 
 bool RadioCatalog::containsUrl(const String& url) const {
   const Text address = trimmed(url);
-  return address.size && listedUrl(m_blob, m_size, HeaderBytes, address);
+  return address.size && listedStationId(m_blob, m_size, HeaderBytes, address);
 }
 
 RadioCatalog::Result RadioCatalog::remove(const String& id) {
@@ -618,7 +633,7 @@ RadioCatalog::Result RadioCatalog::restorePresets() {
   for (const Preset& preset : Presets) {
     const uint16_t bit = presetBit(preset);
     if ((suppressed & bit) &&
-        !listedUrl(m_blob, m_size, HeaderBytes, {preset.url, std::strlen(preset.url)})) {
+        !listedStationId(m_blob, m_size, HeaderBytes, {preset.url, std::strlen(preset.url)})) {
       keepSuppressed &= uint16_t(~bit);
     }
   }

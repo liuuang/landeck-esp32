@@ -33,6 +33,7 @@ public:
     bool configured = false;
     bool available = false;
     bool localBuild = false;
+    bool canInstallNow = false;
   };
 
   using PrepareInstall = bool (*)();
@@ -44,6 +45,8 @@ public:
   bool setEnabled(bool enabled);
   bool resetPreferences();
   bool request();
+  bool requestInstallNow(const char* version);
+  bool immediateInstallInProgress() const { return m_installNow.load(); }
   bool localUploadAvailable() const;
   bool localUploadBusy() const;
   // Takes ownership of the heap_caps_malloc buffer only on Accepted.
@@ -69,6 +72,7 @@ private:
   std::atomic<Job> m_job{Job::None};
   std::atomic<bool> m_enabled{false}, m_busy{false}, m_requested{false};
   std::atomic<bool> m_connected{false}, m_idleReady{false};
+  std::atomic<bool> m_stopped{false}, m_localHealthy{false}, m_installNow{false};
   std::atomic<bool> m_trialPending{false}, m_bootCheckDue{true};
   std::atomic<bool> m_candidateReady{false}, m_candidateManual{false};
   std::atomic<uint8_t*> m_localUpload{nullptr};

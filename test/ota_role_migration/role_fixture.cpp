@@ -7,15 +7,21 @@
 static void testCastRadioDelay(Settings& settings) {
   Preferences prefs;
   assert(prefs.begin("app", false));
-  assert(settings.castRadioDelaySeconds() == 0);
+  constexpr uint16_t defaultSeconds = 10;
+  assert(settings.castRadioDelaySeconds() == defaultSeconds);
+  assert(!prefs.isKey("castRadioDelay"));
   assert(settings.get().volumePct == 30);
   settings.mutableGet().volumePct = 47;
   assert(settings.save());
-  assert(settings.saveCastRadioDelaySeconds(0));
-  assert(!prefs.isKey("castRadioDelay"));
-  assert(settings.saveCastRadioDelaySeconds(45));
 
   Settings restarted;
+  assert(restarted.begin() && restarted.castRadioDelaySeconds() == defaultSeconds);
+  assert(!prefs.isKey("castRadioDelay"));
+  assert(restarted.saveCastRadioDelaySeconds(0));
+  assert(prefs.isKey("castRadioDelay"));
+  assert(prefs.getUShort("castRadioDelay", defaultSeconds) == 0);
+  assert(restarted.begin() && restarted.castRadioDelaySeconds() == 0);
+  assert(restarted.saveCastRadioDelaySeconds(45));
   assert(restarted.begin() && restarted.castRadioDelaySeconds() == 45);
   assert(restarted.get().volumePct == 47);
   assert(restarted.role() == settings.role());
@@ -31,12 +37,12 @@ static void testCastRadioDelay(Settings& settings) {
   assert(!restarted.saveCastRadioDelaySeconds(maxSeconds + 1));
   assert(restarted.begin() && restarted.castRadioDelaySeconds() == maxSeconds);
   assert(prefs.putUShort("castRadioDelay", maxSeconds + 1) == sizeof(maxSeconds));
-  assert(restarted.begin() && restarted.castRadioDelaySeconds() == 0);
+  assert(restarted.begin() && restarted.castRadioDelaySeconds() == defaultSeconds);
 
   assert(restarted.saveCastRadioDelaySeconds(120));
-  assert(restarted.factoryReset() && restarted.castRadioDelaySeconds() == 0);
+  assert(restarted.factoryReset() && restarted.castRadioDelaySeconds() == defaultSeconds);
   assert(!prefs.isKey("castRadioDelay"));
-  assert(restarted.begin() && restarted.castRadioDelaySeconds() == 0);
+  assert(restarted.begin() && restarted.castRadioDelaySeconds() == defaultSeconds);
   assert(restarted.get().volumePct == 30);
 }
 
